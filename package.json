@@ -1,0 +1,9 @@
+{
+  "name": "clinicos",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.10.0" },
+  "scripts": {
+    "test": "node --experimental-strip-types --test packages/clinic-domain/*.test.ts"
+  }
+}

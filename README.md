@@ -17,4 +17,4 @@ Milestone C1 is underway in the [Clinic workflow and validation catalogue](docs/
 
 ## Current state
 
-This repository contains the starting product contract. Implementation has not begun here. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
+This repository contains the starting product contract and the first Clinic domain rules in `packages/clinic-domain`. Run `npm test` with Node.js 22 to check the visit transitions. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
