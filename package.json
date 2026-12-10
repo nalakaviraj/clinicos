@@ -2,10 +2,13 @@
   "name": "clinicos",
   "private": true,
   "type": "module",
+  "workspaces": ["apps/*"],
   "engines": {
     "node": ">=22.10.0"
   },
   "scripts": {
+    "dev": "npm run dev --workspace branch-web",
+    "build": "npm run build --workspace branch-web",
     "test": "node --experimental-strip-types --test packages/clinic-domain/*.test.ts"
   },
   "dependencies": {

@@ -19,6 +19,10 @@ Milestone C1 is underway in the [Clinic workflow and validation catalogue](docs/
 
 This repository contains the starting product contract and first Clinic domain/persistence rules in `packages/clinic-domain`. Run `npm test` with Node.js 22 for the state-transition tests. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
 
+## Branch interface preview
+
+Run `npm install` and `npm run dev`, then open the local address printed by Vite (normally `http://127.0.0.1:5173/`). The branch dashboard, patient list, registration dialog and queue-stage controls are an **interactive UI demo**. Its sample records and changes exist only in browser memory and disappear on refresh. It is not connected to MySQL, authentication or the sync outbox yet. Use `npm run build` to verify the interface build.
+
 The first MySQL migration is [`db/001_clinic_visit_outbox.sql`](db/001_clinic_visit_outbox.sql). `applyVisitCommand` locks a branch visit and commits its state change with a pending outbox event in one database transaction. It supports Vitals completion, consultation completion, and a confirmed POS sale. A repeated confirmation for the same POS sale creates no second event. The integration test runs only when `CLINICOS_TEST_MYSQL_URL` points to a **fresh, disposable** MySQL database; it applies the migration itself.
 
 This slice does not yet include patient registration, authorization, HTTP endpoints, a sync worker, or a user interface. The outbox has no sender until that worker is built.
