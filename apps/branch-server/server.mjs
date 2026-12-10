@@ -185,6 +185,85 @@ app.post("/api/visits/:visitId/consultation", async (request, reply) => {
   }
 });
 
+// POS reads this queue to create its own sale; no POS tables live in the Clinic schema.
+app.get("/api/pos/handoffs", async () => {
+  const [handoffs] = await pool.execute(
+    `SELECT v.id AS visitId, v.branch_id AS branchId, v.chart_number AS chartNumber,
+      p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
+      p.assigned_doctor AS doctor, c.id AS consultationId, c.diagnosis,
+      c.prescription_notes AS prescriptionNotes, c.created_at AS handedOffAt
+     FROM clinic_visits v
+     JOIN clinic_patients p ON p.id = v.patient_id AND p.branch_id = v.branch_id
+     JOIN clinic_consultations c ON c.visit_id = v.id AND c.branch_id = v.branch_id
+     WHERE v.branch_id = ? AND v.status = 'AWAITING_POS'
+     ORDER BY c.created_at ASC LIMIT 200`,
+    [branchId],
+  );
+  if (handoffs.length === 0) return [];
+  const ids = handoffs.map((handoff) => handoff.consultationId);
+  const placeholders = ids.map(() => "?").join(",");
+  const [items] = await pool.execute(
+    `SELECT consultation_id AS consultationId, medication_name AS medicationName,
+      dose, frequency, duration_days AS durationDays, quantity, instructions
+     FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
+    ids,
+  );
+  const byConsultation = new Map();
+  for (const item of items) {
+    const collection = byConsultation.get(item.consultationId) ?? [];
+    collection.push({ medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions });
+    byConsultation.set(item.consultationId, collection);
+  }
+  return handoffs.map((handoff) => ({ ...handoff, prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
+});
+
+// The POS service posts its committed sale ID here. Retries are safe for the same sale.
+app.post("/api/visits/:visitId/pos-sale", async (request, reply) => {
+  const saleId = String(request.body?.saleId ?? "").trim();
+  if (!saleId || saleId.length > 100) return reply.code(400).send({ error: "A POS sale ID of 1–100 characters is required." });
+  const visitId = String(request.params.visitId);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT id, status, version, pos_sale_id AS posSaleId FROM clinic_visits WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [visitId, branchId],
+    );
+    const visit = rows[0];
+    if (!visit) {
+      await connection.rollback();
+      return reply.code(404).send({ error: "Visit was not found at this branch." });
+    }
+    if (visit.status === "COMPLETED" && visit.posSaleId === saleId) {
+      await connection.commit();
+      return reply.code(200).send({ visitId, saleId, status: "COMPLETED", idempotent: true });
+    }
+    if (visit.status !== "AWAITING_POS" || visit.posSaleId) {
+      await connection.rollback();
+      return reply.code(409).send({ error: "Visit is not awaiting a POS sale." });
+    }
+    const nextVersion = Number(visit.version) + 1;
+    const completedAt = new Date().toISOString();
+    await connection.execute(
+      "UPDATE clinic_visits SET status = 'COMPLETED', pos_sale_id = ?, completed_at = ?, version = ? WHERE id = ? AND branch_id = ?",
+      [saleId, completedAt, nextVersion, visitId, branchId],
+    );
+    const event = { visitId, branchId, version: nextVersion, saleId, status: "COMPLETED", completedAt };
+    await connection.execute(
+      "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.pos-sale-confirmed', ?)",
+      [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
+    );
+    await connection.commit();
+    return reply.code(200).send({ visitId, saleId, status: "COMPLETED", version: nextVersion });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "POS sale confirmation failed");
+    return reply.code(409).send({ error: "POS sale could not be linked. Check the sale ID and retry." });
+  } finally {
+    connection.release();
+  }
+});
+
 app.post("/api/patients", async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
