@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import './App.css'
+import AdminSettings from './AdminSettings'
 
 type Stage = 'Waiting for vitals' | 'Waiting for doctor' | 'Awaiting POS' | 'Completed'
 type Patient = { id: string; name: string; mrn: string; phone: string; visit: string; stage: Stage; doctor: string; time: string }
@@ -33,6 +34,8 @@ function App() {
   const [serverState, setServerState] = useState<'checking' | 'connected' | 'offline'>('checking')
   const [authToken, setAuthToken] = useState(() => sessionStorage.getItem('clinicos_session') ?? '')
   const [authUser, setAuthUser] = useState<AuthUser | null>(null)
+  const [branchName, setBranchName] = useState('Branch')
+  const [branchTimezone, setBranchTimezone] = useState('Asia/Colombo')
   const [authChecking, setAuthChecking] = useState(true)
   const [loginNotice, setLoginNotice] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
@@ -52,13 +55,15 @@ function App() {
         const session = await sessionResponse.json()
         if (!active) return
         setAuthUser(session.user)
-        const [healthResponse, visitsResponse] = await Promise.all([
+        const [healthResponse, visitsResponse, branchResponse] = await Promise.all([
           fetch(`${branchApi}/api/health`), fetch(`${branchApi}/api/visits`, { headers: { Authorization: `Bearer ${authToken}` } }),
+          fetch(`${branchApi}/api/branch`, { headers: { Authorization: `Bearer ${authToken}` } }),
         ])
-        if (!healthResponse.ok || !visitsResponse.ok) throw new Error('Branch API unavailable')
-        const visits = await visitsResponse.json()
+        if (!healthResponse.ok || !visitsResponse.ok || !branchResponse.ok) throw new Error('Branch API unavailable')
+        const [visits, branch] = await Promise.all([visitsResponse.json(), branchResponse.json()])
         if (!Array.isArray(visits)) throw new Error('Invalid branch response')
         if (!active) return
+        setBranchName(branch.branchName); setBranchTimezone(branch.timezone)
         const statuses: Record<string, Stage> = {
           WAITING_VITALS: 'Waiting for vitals', WAITING_DOCTOR: 'Waiting for doctor',
           AWAITING_POS: 'Awaiting POS', COMPLETED: 'Completed',
@@ -66,7 +71,7 @@ function App() {
         setPatients(visits.map((v: Record<string, string>) => ({
           id: v.visitId, name: `${v.firstName} ${v.lastName}`, mrn: v.mrn, phone: v.phone,
           visit: v.chartNumber, stage: statuses[v.status] ?? 'Waiting for vitals',
-          doctor: v.doctor, time: new Date(v.createdAt).toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit' }),
+          doctor: v.doctor, time: new Date(v.createdAt).toLocaleTimeString('en-LK', { timeZone: branch.timezone, hour: '2-digit', minute: '2-digit' }),
         })))
         setServerState('connected')
       } catch {
@@ -192,16 +197,16 @@ function App() {
   return <div className="app-shell">
     <aside className={`sidebar ${showMenu ? 'mobile-open' : ''}`}>
       <div className="brand"><div className="brand-mark">✚</div><div><strong>clinic<span>OS</span></strong><small>BRANCH WORKSPACE</small></div></div>
-      <div className="branch-card"><div className="branch-dot" /><div><strong>Demo Clinic</strong><span>Sample branch · UI preview</span></div><b>⌄</b></div>
+      <div className="branch-card"><div className="branch-dot" /><div><strong>{branchName}</strong><span>Local branch</span></div><b>⌄</b></div>
       <nav>{nav.map(section => <div className="nav-section" key={section.group}><div className="nav-group">{section.group}</div>{section.items.map(item => <button className={`nav-item ${view === item ? 'active' : ''}`} key={item} onClick={() => { setView(item); setShowMenu(false) }}><Icon name={item} />{item}{item === 'Active chart' && <em>{counts.active}</em>}</button>)}</div>)}</nav>
       <div className="sidebar-bottom"><div className="sync-pill"><span className={serverState === 'connected' ? 'online' : ''} /> {serverState === 'connected' ? 'Branch server connected' : serverState === 'checking' ? 'Connecting to branch…' : 'Branch server offline'}</div><div className="profile"><div className="profile-avatar">{initials(authUser.fullName)}</div><div><strong>{authUser.fullName}</strong><span>{authUser.role}</span></div><button className="signout-link" onClick={signOut}>Sign out</button></div></div>
     </aside>
     <main className="main">
-      <header className="topbar"><div className="crumb"><button className="mobile-menu" onClick={() => setShowMenu(v => !v)} aria-label="Toggle menu">☰</button>Workspace <span>/</span> <strong>{view}</strong></div><div className="top-actions"><span className="demo-tag">BRANCH WORKSPACE</span><span className="today">{new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span><button className="circle" aria-label="Notifications">♧</button><div className="top-avatar">{initials(authUser.fullName)}</div></div></header>
-      <div className="content"><div className="page-heading"><div><div className="eyebrow">CLINIC OPERATIONS <span>·</span> DEMO CLINIC</div><h1>{title}</h1><p>{subtitle}</p></div>{['receptionist', 'admin'].includes(authUser.role) && <button className="primary" onClick={() => setShowRegistration(true)}>＋ New patient</button>}</div>
+      <header className="topbar"><div className="crumb"><button className="mobile-menu" onClick={() => setShowMenu(v => !v)} aria-label="Toggle menu">☰</button>Workspace <span>/</span> <strong>{view}</strong></div><div className="top-actions"><span className="demo-tag">BRANCH WORKSPACE</span><span className="today">{new Date().toLocaleDateString('en-GB', { timeZone: branchTimezone, day: 'numeric', month: 'short', year: 'numeric' })}</span><button className="circle" aria-label="Notifications">♧</button><div className="top-avatar">{initials(authUser.fullName)}</div></div></header>
+      <div className="content"><div className="page-heading"><div><div className="eyebrow">CLINIC OPERATIONS <span>·</span> {branchName.toUpperCase()}</div><h1>{title}</h1><p>{subtitle}</p></div>{['receptionist', 'admin'].includes(authUser.role) && <button className="primary" onClick={() => setShowRegistration(true)}>＋ New patient</button>}</div>
       {notice && <div className="notice" role="status"><span>ⓘ</span>{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
       {view === 'Dashboard' && <><div className="summary-grid"><Stat label="ACTIVE VISITS" value={counts.active} detail="Patients in progress" icon="◫" tone="blue"/><Stat label="WAITING FOR VITALS" value={counts.vitals} detail="Ready for nurse" icon="♥" tone="sky"/><Stat label="WAITING FOR DOCTOR" value={counts.doctor} detail="In consultation queue" icon="✚" tone="amber"/><Stat label="AWAITING POS" value={counts.pos} detail="Consultation finished" icon="▤" tone="violet"/></div><div className="section-head"><div><h2>Live patient flow</h2><p>Track today's visits across every station.</p></div><button className="text-button" onClick={() => setView('Active chart')}>View active chart →</button></div></>}
-      {(view === 'Dashboard' || view === 'Active chart' || view === 'Patients' || view === 'Vitals' || view === 'Consultations') ? <div className="panel"><div className="panel-top"><div><h3>{view === 'Patients' ? 'Patient list' : view === 'Vitals' ? 'Vitals queue' : view === 'Consultations' ? 'Consultation queue' : 'Today’s visits'}</h3><p>{visible.length} patients shown · Demo records</p></div><div className="filters"><input aria-label="Search patients" placeholder="⌕  Search name, MRN, phone..." value={search} onChange={e => setSearch(e.target.value)}/><select aria-label="Filter visits" value={filter} onChange={e => setFilter(e.target.value)}><option>All visits</option>{Object.keys(stageClass).map(s => <option key={s}>{s}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>VISIT</th><th>DOCTOR</th><th>ARRIVED</th><th>STATUS</th><th></th></tr></thead><tbody>{visible.map(p => <tr key={p.id}><td><div className="person"><span className="avatar">{initials(p.name)}</span><div><strong>{p.name}</strong><small>{p.mrn} · {p.phone}</small></div></div></td><td>{p.visit}</td><td>{p.doctor}</td><td>{p.time}</td><td><span className={`status ${stageClass[p.stage]}`}><i/>{p.stage}</span></td><td><button className="row-action" onClick={() => setSelected(p)}>Open →</button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No matching visits. Try another search or filter.</div>}</div></div> : <div className="panel placeholder"><span className="placeholder-icon">▤</span><h2>{view} workspace</h2><p>This area is planned. The first runnable slice focuses on the patient journey.</p></div>}
+      {(view === 'Dashboard' || view === 'Active chart' || view === 'Patients' || view === 'Vitals' || view === 'Consultations') ? <div className="panel"><div className="panel-top"><div><h3>{view === 'Patients' ? 'Patient list' : view === 'Vitals' ? 'Vitals queue' : view === 'Consultations' ? 'Consultation queue' : 'Today’s visits'}</h3><p>{visible.length} visits shown at this branch</p></div><div className="filters"><input aria-label="Search patients" placeholder="⌕  Search name, MRN, phone..." value={search} onChange={e => setSearch(e.target.value)}/><select aria-label="Filter visits" value={filter} onChange={e => setFilter(e.target.value)}><option>All visits</option>{Object.keys(stageClass).map(s => <option key={s}>{s}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>VISIT</th><th>DOCTOR</th><th>ARRIVED</th><th>STATUS</th><th></th></tr></thead><tbody>{visible.map(p => <tr key={p.id}><td><div className="person"><span className="avatar">{initials(p.name)}</span><div><strong>{p.name}</strong><small>{p.mrn} · {p.phone}</small></div></div></td><td>{p.visit}</td><td>{p.doctor}</td><td>{p.time}</td><td><span className={`status ${stageClass[p.stage]}`}><i/>{p.stage}</span></td><td><button className="row-action" onClick={() => setSelected(p)}>Open →</button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No matching visits. Try another search or filter.</div>}</div></div> : view === 'Settings' && authUser.role === 'admin' ? <AdminSettings api={branchApi} token={authToken} onBranchUpdate={branch => { setBranchName(branch.branchName); setBranchTimezone(branch.timezone) }}/> : <div className="panel placeholder"><span className="placeholder-icon">▤</span><h2>{view} workspace</h2><p>{view === 'Settings' ? 'Only a branch administrator can manage settings.' : 'This area is planned. The first runnable slice focuses on the patient journey.'}</p></div>}
       <div className="demo-foot">Development preview · Use synthetic records while the branch workflow is being validated</div>
       </div>
     </main>

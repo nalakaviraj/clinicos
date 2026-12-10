@@ -119,6 +119,11 @@ app.post("/api/auth/login", async (request, reply) => {
 
 app.get("/api/auth/me", async (request) => ({ user: request.auth }));
 
+app.get("/api/branch", async () => {
+  const [rows] = await pool.execute("SELECT branch_id AS branchId, branch_name AS branchName, timezone FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
+  return rows[0] ?? { branchId, branchName: process.env.CLINICOS_BRANCH_NAME ?? "Branch", timezone: process.env.CLINICOS_TIMEZONE ?? "Asia/Colombo" };
+});
+
 app.post("/api/auth/logout", async (request, reply) => {
   await pool.execute("DELETE FROM clinic_sessions WHERE token_hash = ? AND branch_id = ?", [request.sessionTokenHash, branchId]);
   return reply.code(204).send();
@@ -180,6 +185,27 @@ app.patch("/api/auth/users/:userId", { preHandler: [requireRoles("admin")] }, as
   await pool.execute(`UPDATE clinic_users SET ${updates.join(", ")} WHERE id = ? AND branch_id = ?`, values);
   if (active === false || password !== null) await pool.execute("DELETE FROM clinic_sessions WHERE user_id = ? AND branch_id = ?", [request.params.userId, branchId]);
   return { id: request.params.userId, updated: true };
+});
+
+app.get("/api/settings/branch", { preHandler: [requireRoles("admin")] }, async () => {
+  const [rows] = await pool.execute("SELECT branch_id AS branchId, branch_name AS branchName, timezone FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
+  return rows[0] ?? { branchId, branchName: process.env.CLINICOS_BRANCH_NAME ?? "Branch", timezone: process.env.CLINICOS_TIMEZONE ?? "Asia/Colombo" };
+});
+
+app.patch("/api/settings/branch", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const branchName = String(request.body?.branchName ?? "").trim();
+  const timezone = String(request.body?.timezone ?? "").trim();
+  if (!branchName || branchName.length > 160 || !timezone || timezone.length > 64) {
+    return reply.code(400).send({ error: "Enter a branch name and a valid time zone." });
+  }
+  try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }); }
+  catch { return reply.code(400).send({ error: "Choose a supported time zone." }); }
+  await pool.execute(
+    `INSERT INTO clinic_branch_settings (branch_id, branch_name, timezone, updated_by) VALUES (?, ?, ?, ?)
+     ON DUPLICATE KEY UPDATE branch_name = VALUES(branch_name), timezone = VALUES(timezone), updated_by = VALUES(updated_by)`,
+    [branchId, branchName, timezone, request.auth.id],
+  );
+  return { branchId, branchName, timezone };
 });
 
 app.get("/api/visits", async () => {
