@@ -27,6 +27,8 @@ Run `npm install` and `npm run dev`, then open the local address printed by Vite
 
 Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. An installer and the branch-server connection are later steps; this shell still uses the prototype's demo data.
 
+To create the Windows x64 preview installer on Windows, run `npm install` then `npm run package:win`. The NSIS setup wizard installs per-user and creates Start Menu and desktop shortcuts. The output is written to `release/`. This installer is for the UI preview only: it still has demo data and does not install or connect to a branch server. Do not distribute it as a clinic production installer.
+
 The first MySQL migration is [`db/001_clinic_visit_outbox.sql`](db/001_clinic_visit_outbox.sql). `applyVisitCommand` locks a branch visit and commits its state change with a pending outbox event in one database transaction. It supports Vitals completion, consultation completion, and a confirmed POS sale. A repeated confirmation for the same POS sale creates no second event. The integration test runs only when `CLINICOS_TEST_MYSQL_URL` points to a **fresh, disposable** MySQL database; it applies the migration itself.
 
 This slice does not yet include patient registration, authorization, HTTP endpoints, a sync worker, or a user interface. The outbox has no sender until that worker is built.
