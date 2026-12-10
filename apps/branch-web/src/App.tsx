@@ -30,6 +30,7 @@ function App() {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('All visits')
   const [showRegistration, setShowRegistration] = useState(false)
+  const [showVitals, setShowVitals] = useState(false)
   const [selected, setSelected] = useState<Patient | null>(null)
   const [notice, setNotice] = useState('')
   const [showMenu, setShowMenu] = useState(false)
@@ -74,14 +75,6 @@ function App() {
     doctor: patients.filter(p => p.stage === 'Waiting for doctor').length,
     pos: patients.filter(p => p.stage === 'Awaiting POS').length,
   }
-  function changeStage(patient: Patient) {
-    const next: Stage | null = patient.stage === 'Waiting for vitals' ? 'Waiting for doctor' : patient.stage === 'Waiting for doctor' ? 'Awaiting POS' : null
-    if (!next) return
-    const updated = { ...patient, stage: next }
-    setPatients(list => list.map(p => p.id === patient.id ? updated : p))
-    setSelected(updated)
-    setNotice(`${patient.name} moved to ${next.toLowerCase()}. Demo change only.`)
-  }
   async function register(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -107,6 +100,24 @@ function App() {
       setServerState('offline'); setNotice('Could not reach the branch server. The patient was not saved.')
     }
   }
+  async function saveVitals(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selected) return
+    const values = Object.fromEntries(new FormData(event.currentTarget).entries())
+    try {
+      const response = await fetch(`${branchApi}/api/visits/${selected.id}/vitals`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(values),
+      })
+      const result = await response.json()
+      if (!response.ok) { setNotice(result.error ?? 'Vitals could not be saved.'); return }
+      const updated = { ...selected, stage: 'Waiting for doctor' as Stage }
+      setPatients(list => list.map(p => p.id === selected.id ? updated : p))
+      setSelected(updated); setShowVitals(false)
+      setNotice(`Vitals saved. ${result.doctorToken} entered the doctor queue.`)
+    } catch {
+      setServerState('offline'); setNotice('Could not reach the branch server. Vitals were not saved.')
+    }
+  }
   const title = view === 'Dashboard' ? 'Good morning, Viraj' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : `Manage ${view.toLowerCase()} at this branch.`
   return <div className="app-shell">
@@ -126,7 +137,8 @@ function App() {
       </div>
     </main>
     {showRegistration && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowRegistration(false) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">RECEPTION</div><h2>Register a patient</h2><p>Create a demonstration visit in the vitals queue.</p></div><button onClick={() => setShowRegistration(false)} aria-label="Close">×</button></div><form onSubmit={register}><div className="form-grid"><label>First name<input name="firstName" required placeholder="First name" /></label><label>Last name<input name="lastName" required placeholder="Last name" /></label><label className="wide">Phone number<input name="phone" required pattern="0[1-9][0-9]{8}" placeholder="07XXXXXXXX" maxLength={10}/></label><label className="wide">Address<input name="address" required placeholder="Patient address" /></label><label className="wide">Assigned doctor<select name="doctor"><option>Dr. Fernando</option><option>Dr. Perera</option></select></label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowRegistration(false)}>Cancel</button><button className="primary" type="submit">Register & queue →</button></div></form></div></div>}
-    {selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setSelected(null) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VISIT {selected.visit}</div><h2>{selected.name}</h2><p>{selected.mrn} · {selected.phone}</p></div><button onClick={() => setSelected(null)} aria-label="Close">×</button></div><div className="visit-detail"><div><small>CURRENT STAGE</small><span className={`status ${stageClass[selected.stage]}`}><i/>{selected.stage}</span></div><div><small>ASSIGNED DOCTOR</small><strong>{selected.doctor}</strong></div><div><small>ARRIVAL</small><strong>{selected.time}</strong></div></div><p className="dialog-note">Demo workflow only. No clinical measurements, consultation or sale is recorded.</p><div className="dialog-actions"><button className="secondary" onClick={() => setSelected(null)}>Close</button>{selected.stage !== 'Completed' && selected.stage !== 'Awaiting POS' && <button className="primary" onClick={() => changeStage(selected)}>Move to next stage →</button>}</div></div></div>}
+    {selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setSelected(null) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VISIT {selected.visit}</div><h2>{selected.name}</h2><p>{selected.mrn} · {selected.phone}</p></div><button onClick={() => setSelected(null)} aria-label="Close">×</button></div><div className="visit-detail"><div><small>CURRENT STAGE</small><span className={`status ${stageClass[selected.stage]}`}><i/>{selected.stage}</span></div><div><small>ASSIGNED DOCTOR</small><strong>{selected.doctor}</strong></div><div><small>ARRIVAL</small><strong>{selected.time}</strong></div></div><p className="dialog-note">Development preview. Do not enter real patient information.</p><div className="dialog-actions"><button className="secondary" onClick={() => setSelected(null)}>Close</button>{selected.stage === 'Waiting for vitals' && serverState === 'connected' && <button className="primary" onClick={() => setShowVitals(true)}>Record vitals →</button>}</div></div></div>}
+    {showVitals && selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowVitals(false) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VITALS · {selected.visit}</div><h2>Record measurements</h2><p>{selected.name} · Branch development server</p></div><button onClick={() => setShowVitals(false)} aria-label="Close">×</button></div><form onSubmit={saveVitals}><div className="form-grid"><label>Height (cm)<input name="heightCm" type="number" min="0.1" step="0.1" required /></label><label>Weight (kg)<input name="weightKg" type="number" min="0.1" step="0.1" required /></label><label>Systolic BP<input name="bpSystolic" type="number" min="1" required /></label><label>Diastolic BP<input name="bpDiastolic" type="number" min="1" required /></label><label>Pulse (bpm)<input name="pulse" type="number" min="1" required /></label><label>SpO2 (%)<input name="spo2" type="number" min="1" required /></label><label>Temperature (°F)<input name="temperatureF" type="number" min="0.1" step="0.1" required /></label><label>Respiratory rate<input name="respRate" type="number" min="1" /></label><label>Blood sugar<input name="bloodSugar" type="number" min="0.1" step="0.1" /></label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowVitals(false)}>Cancel</button><button className="primary" type="submit">Save & send to doctor →</button></div></form></div></div>}
   </div>
 }
 function Stat({label,value,detail,icon,tone}:{label:string;value:number;detail:string;icon:string;tone:string}){return <div className="stat"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}<span>↗</span></div><div className="stat-detail">{detail}</div></div>}

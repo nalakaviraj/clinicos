@@ -29,7 +29,7 @@ Run `npm install` and then `npm run desktop:dev` to launch the same interface in
 
 ## Branch API development setup
 
-Create an empty MySQL database, then apply `db/001_clinic_visit_outbox.sql` followed by `db/002_clinic_patients.sql`. Start the API with `CLINICOS_BRANCH_ID=<uuid> CLINICOS_MYSQL_URL=<mysql-url> npm run branch:dev`; it binds to `127.0.0.1:3001` unless configured otherwise. Start `npm run dev` in another terminal and open the renderer. The first API slice supports a health check, branch visit list, and atomic patient + visit + pending outbox registration.
+Create an empty MySQL database, then apply `db/001_clinic_visit_outbox.sql`, `db/002_clinic_patients.sql`, and `db/003_clinic_vitals.sql` in order. Start the API with `CLINICOS_BRANCH_ID=<uuid> CLINICOS_MYSQL_URL=<mysql-url> npm run branch:dev`; it binds to `127.0.0.1:3001` unless configured otherwise. Start `npm run dev` in another terminal and open the renderer. The API supports health, branch visit list, atomic patient registration, and atomic Vitals recording plus doctor queue transition. Both write pending outbox events in the same transaction.
 
 To create the Windows x64 preview installer on Windows, run `npm install` then `npm run package:win`. The NSIS setup wizard installs per-user and creates Start Menu and desktop shortcuts. The output is written to `release/`. This installer is for the UI preview only: it still has demo data and does not install or connect to a branch server. Do not distribute it as a clinic production installer.
 

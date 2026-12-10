@@ -21,12 +21,84 @@ app.get("/api/visits", async () => {
   const [rows] = await pool.execute(
     `SELECT v.id AS visitId, v.patient_id AS patientId, p.mrn, p.first_name AS firstName,
       p.last_name AS lastName, p.phone, p.assigned_doctor AS doctor, v.chart_number AS chartNumber,
-      v.queue_token AS queueToken, v.status, v.created_at AS createdAt
+      v.queue_token AS queueToken, v.doctor_token AS doctorToken, v.status, v.created_at AS createdAt
      FROM clinic_visits v JOIN clinic_patients p ON p.id = v.patient_id
      WHERE v.branch_id = ? AND p.branch_id = ? ORDER BY v.created_at DESC LIMIT 200`,
     [branchId, branchId],
   );
   return rows;
+});
+
+app.post("/api/visits/:visitId/vitals", async (request, reply) => {
+  const body = request.body ?? {};
+  const positive = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
+  const integer = (value) => Number.isInteger(Number(value)) && Number(value) > 0;
+  const requiredDecimals = ["heightCm", "weightKg", "temperatureF"];
+  const requiredIntegers = ["bpSystolic", "bpDiastolic", "pulse", "spo2"];
+  if (!requiredDecimals.every((key) => positive(body[key])) || !requiredIntegers.every((key) => integer(body[key]))) {
+    return reply.code(400).send({ error: "Enter positive values for height, weight, temperature, blood pressure, pulse and SpO2." });
+  }
+  for (const key of ["respRate", "bloodSugar"]) {
+    if (body[key] !== null && body[key] !== "" && body[key] !== undefined && !positive(body[key])) {
+      return reply.code(400).send({ error: `Enter a positive value for ${key}.` });
+    }
+  }
+
+  const visitId = String(request.params.visitId);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT id, status, version, doctor_token AS doctor_token FROM clinic_visits WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [visitId, branchId],
+    );
+    const visit = rows[0];
+    if (!visit) {
+      await connection.rollback();
+      return reply.code(404).send({ error: "Visit was not found at this branch." });
+    }
+    if (visit.status === "WAITING_DOCTOR") {
+      const [existing] = await connection.execute(
+        "SELECT id FROM clinic_vitals WHERE visit_id = ? AND branch_id = ?",
+        [visitId, branchId],
+      );
+      if (existing[0]) {
+        await connection.commit();
+        return reply.code(200).send({ visitId, vitalId: existing[0].id, doctorToken: visit.doctor_token, status: "WAITING_DOCTOR", version: visit.version });
+      }
+    }
+    if (visit.status !== "WAITING_VITALS") {
+      await connection.rollback();
+      return reply.code(409).send({ error: "Visit is no longer waiting for vitals." });
+    }
+
+    const toCelsius = (Number(body.temperatureF) - 32) * 5 / 9;
+    const doctorToken = `D-${randomUUID().split("-")[0].slice(0, 6).toUpperCase()}`;
+    const vitalId = randomUUID();
+    const nextVersion = Number(visit.version) + 1;
+    await connection.execute(
+      `INSERT INTO clinic_vitals (id, visit_id, branch_id, height_cm, weight_kg, bp_systolic, bp_diastolic, pulse, temperature_c, spo2, respiratory_rate, blood_sugar)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [vitalId, visitId, branchId, body.heightCm, body.weightKg, body.bpSystolic, body.bpDiastolic, body.pulse, toCelsius.toFixed(1), body.spo2, body.respRate || null, body.bloodSugar || null],
+    );
+    await connection.execute(
+      "UPDATE clinic_visits SET status = 'WAITING_DOCTOR', doctor_token = ?, version = ? WHERE id = ? AND branch_id = ?",
+      [doctorToken, nextVersion, visitId, branchId],
+    );
+    const event = { visitId, branchId, version: nextVersion, vitalId, doctorToken, status: "WAITING_DOCTOR", measurements: body };
+    await connection.execute(
+      "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.vitals-recorded', ?)",
+      [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
+    );
+    await connection.commit();
+    return reply.code(201).send({ visitId, vitalId, doctorToken, status: "WAITING_DOCTOR", version: nextVersion });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Vitals save failed");
+    return reply.code(500).send({ error: "Vitals could not be saved. Please retry." });
+  } finally {
+    connection.release();
+  }
 });
 
 app.post("/api/patients", async (request, reply) => {
