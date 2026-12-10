@@ -20,6 +20,8 @@ The installer should select modules before creating their schema and services. T
 
 **POS:** products, prices, stock, customers/suppliers, purchases, sales, payments, registers, returns, receipts and financial reports. POS owns its financial and inventory records.
 
+POS supports multiple cashier/reception stations on one branch LAN and a remote POS system for central operations. The [POS branch and remote model](POS_BRANCH_AND_REMOTE_MODEL.md) defines station/register identity, concurrent sales and remote branch commands.
+
 **Connector:** an optional, versioned contract that sends a clinical bill/prescription to POS and returns the confirmed POS outcome. Direct POS sales must work without it. Clinic must have an explicit state for a bill awaiting POS completion.
 
 These are **target boundaries**, not a claim that the current Next.js Clinic and Laravel Billing code already follow them. Their current behavior is mapped in the existing Atlantic workspace under `docs/clinicOS/`. These source-based maps will be migrated with source evidence when the new implementation begins.
@@ -51,5 +53,7 @@ The branch server is the writer for branch-owned clinical work. The remote syste
 | C3: Remote sync | Duplicate, delayed and reordered events are safe; outage/restart/reconnect reconciles; errors are visible |
 | C4: Clinic + POS | Prescription reaches POS and confirmed sale outcome closes the correct visit once |
 | P1: POS-only separation | Clean POS installation completes sale, payment, receipt and return with no Clinic schema/service/configuration |
+| P2: Multi-station branch POS | Multiple checkout clients share one branch server; simultaneous sales, invoice numbering, stock and register reconciliation are correct |
+| P3: Remote POS | Central views show sync freshness; shared changes reach branches; any branch-owned remote write stays pending until branch confirmation |
 
 Do not use visual similarity to the old screens as a gate. Preserve verified business behavior while designing a clearer interface.

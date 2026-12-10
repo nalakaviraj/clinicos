@@ -7,6 +7,7 @@ A new application platform for branch clinics and point-of-sale operations.
 - Clinic and POS are complete products within one platform.
 - Install profiles: Clinic, POS, or Clinic + POS.
 - POS must complete ordinary sales without Clinic.
+- A branch may have multiple checkout stations sharing one local POS server; authorized users also have a [remote POS](docs/POS_BRANCH_AND_REMOTE_MODEL.md).
 - Branches work on a local server during internet outages and synchronize with a remote server when connected.
 - Clinic is the first implementation milestone.
 
