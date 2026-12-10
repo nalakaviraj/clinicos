@@ -17,15 +17,19 @@ Milestone C1 is underway in the [Clinic workflow and validation catalogue](docs/
 
 ## Current state
 
-This repository contains the starting product contract and first Clinic domain/persistence rules in `packages/clinic-domain`. Run `npm test` with Node.js 22 for the state-transition tests. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
+This repository contains the starting product contract, Clinic domain/persistence rules in `packages/clinic-domain`, a React desktop renderer, and the first branch API in `apps/branch-server`. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
 
 ## Branch interface preview
 
-Run `npm install` and `npm run dev`, then open the local address printed by Vite (normally `http://127.0.0.1:5173/`). The branch dashboard, patient list, registration dialog and queue-stage controls are an **interactive UI demo**. Its sample records and changes exist only in browser memory and disappear on refresh. It is not connected to MySQL, authentication or the sync outbox yet. Use `npm run build` to verify the interface build.
+Run `npm install` and `npm run dev`, then open the local address printed by Vite (normally `http://127.0.0.1:5173/`). The branch dashboard and queue show sample rows when the API is unavailable. With the development branch API and database running, registration is stored in MySQL and the queue loads from the server. Other sample rows and stage actions remain demo-only. The API is unauthenticated and loopback-only; use synthetic data. Staff login and authorization must be added before real patient data is used.
 
 ## Desktop client shell
 
-Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. An installer and the branch-server connection are later steps; this shell still uses the prototype's demo data.
+Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used.
+
+## Branch API development setup
+
+Create an empty MySQL database, then apply `db/001_clinic_visit_outbox.sql` followed by `db/002_clinic_patients.sql`. Start the API with `CLINICOS_BRANCH_ID=<uuid> CLINICOS_MYSQL_URL=<mysql-url> npm run branch:dev`; it binds to `127.0.0.1:3001` unless configured otherwise. Start `npm run dev` in another terminal and open the renderer. The first API slice supports a health check, branch visit list, and atomic patient + visit + pending outbox registration.
 
 To create the Windows x64 preview installer on Windows, run `npm install` then `npm run package:win`. The NSIS setup wizard installs per-user and creates Start Menu and desktop shortcuts. The output is written to `release/`. This installer is for the UI preview only: it still has demo data and does not install or connect to a branch server. Do not distribute it as a clinic production installer.
 

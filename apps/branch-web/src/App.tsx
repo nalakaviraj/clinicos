@@ -1,9 +1,10 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import './App.css'
 
 type Stage = 'Waiting for vitals' | 'Waiting for doctor' | 'Awaiting POS' | 'Completed'
 type Patient = { id: string; name: string; mrn: string; phone: string; visit: string; stage: Stage; doctor: string; time: string }
 type View = 'Dashboard' | 'Active chart' | 'Patients' | 'Vitals' | 'Consultations' | 'Reports' | 'Settings'
+const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? 'http://127.0.0.1:3001'
 const seed: Patient[] = [
   { id: '1', name: 'Nadeesha Perera', mrn: 'MRN-10042', phone: '077 328 4510', visit: 'V-1048', stage: 'Waiting for vitals', doctor: 'Dr. Fernando', time: '09:14' },
   { id: '2', name: 'Ruwan Silva', mrn: 'MRN-10037', phone: '071 902 1834', visit: 'V-1047', stage: 'Waiting for doctor', doctor: 'Dr. Fernando', time: '09:02' },
@@ -32,6 +33,36 @@ function App() {
   const [selected, setSelected] = useState<Patient | null>(null)
   const [notice, setNotice] = useState('')
   const [showMenu, setShowMenu] = useState(false)
+  const [serverState, setServerState] = useState<'checking' | 'connected' | 'offline'>('checking')
+
+  useEffect(() => {
+    let active = true
+    async function loadBranchData() {
+      try {
+        const [healthResponse, visitsResponse] = await Promise.all([
+          fetch(`${branchApi}/api/health`), fetch(`${branchApi}/api/visits`),
+        ])
+        if (!healthResponse.ok || !visitsResponse.ok) throw new Error('Branch API unavailable')
+        const visits = await visitsResponse.json()
+        if (!Array.isArray(visits)) throw new Error('Invalid branch response')
+        if (!active) return
+        const statuses: Record<string, Stage> = {
+          WAITING_VITALS: 'Waiting for vitals', WAITING_DOCTOR: 'Waiting for doctor',
+          AWAITING_POS: 'Awaiting POS', COMPLETED: 'Completed',
+        }
+        setPatients(visits.map((v: Record<string, string>) => ({
+          id: v.visitId, name: `${v.firstName} ${v.lastName}`, mrn: v.mrn, phone: v.phone,
+          visit: v.chartNumber, stage: statuses[v.status] ?? 'Waiting for vitals',
+          doctor: v.doctor, time: new Date(v.createdAt).toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit' }),
+        })))
+        setServerState('connected')
+      } catch {
+        if (active) setServerState('offline')
+      }
+    }
+    void loadBranchData()
+    return () => { active = false }
+  }, [])
 
   const visible = useMemo(() => patients.filter(p => {
     const matches = `${p.name} ${p.mrn} ${p.phone} ${p.visit}`.toLowerCase().includes(search.toLowerCase())
@@ -51,20 +82,30 @@ function App() {
     setSelected(updated)
     setNotice(`${patient.name} moved to ${next.toLowerCase()}. Demo change only.`)
   }
-  function register(event: FormEvent<HTMLFormElement>) {
+  async function register(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const name = `${String(form.get('firstName')).trim()} ${String(form.get('lastName')).trim()}`.trim()
     const phone = String(form.get('phone')).trim()
     if (!/^0[1-9]\d{8}$/.test(phone)) { setNotice('Enter a valid 10-digit Sri Lankan phone number.'); return }
-    if (patients.some(p => p.phone.replace(/\s/g, '') === phone)) { setNotice('A patient with this phone number is already in this demo list.'); return }
-    const patient: Patient = {
-      id: crypto.randomUUID(), name, phone, mrn: `MRN-${10043 + patients.length - seed.length}`,
-      visit: `V-${1049 + patients.length - seed.length}`, stage: 'Waiting for vitals',
-      doctor: String(form.get('doctor')), time: new Date().toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit' }),
+    if (serverState !== 'connected') { setNotice('Branch server is offline. Registration is unavailable in preview mode.'); return }
+    try {
+      const response = await fetch(`${branchApi}/api/patients`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ firstName: form.get('firstName'), lastName: form.get('lastName'), phone, address: form.get('address'), doctor: form.get('doctor') }),
+      })
+      const result = await response.json()
+      if (!response.ok) { setNotice(result.error ?? 'Patient could not be registered.'); return }
+      const patient: Patient = {
+        id: result.id, name, phone, mrn: result.mrn, visit: result.chartNumber,
+        stage: 'Waiting for vitals', doctor: result.doctor,
+        time: new Date().toLocaleTimeString('en-LK', { hour: '2-digit', minute: '2-digit' }),
+      }
+      setPatients(list => [patient, ...list]); setShowRegistration(false); setView('Active chart')
+      setNotice(`${name} registered and saved to the branch development database.`)
+    } catch {
+      setServerState('offline'); setNotice('Could not reach the branch server. The patient was not saved.')
     }
-    setPatients(list => [patient, ...list]); setShowRegistration(false); setView('Active chart')
-    setNotice(`${name} added to the demo vitals queue. No data was saved to a server.`)
   }
   const title = view === 'Dashboard' ? 'Good morning, Viraj' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : `Manage ${view.toLowerCase()} at this branch.`
@@ -73,7 +114,7 @@ function App() {
       <div className="brand"><div className="brand-mark">✚</div><div><strong>clinic<span>OS</span></strong><small>BRANCH WORKSPACE</small></div></div>
       <div className="branch-card"><div className="branch-dot" /><div><strong>Demo Clinic</strong><span>Sample branch · UI preview</span></div><b>⌄</b></div>
       <nav>{nav.map(section => <div className="nav-section" key={section.group}><div className="nav-group">{section.group}</div>{section.items.map(item => <button className={`nav-item ${view === item ? 'active' : ''}`} key={item} onClick={() => { setView(item); setShowMenu(false) }}><Icon name={item} />{item}{item === 'Active chart' && <em>{counts.active}</em>}</button>)}</div>)}</nav>
-      <div className="sidebar-bottom"><div className="sync-pill"><span /> Demo mode · no server</div><div className="profile"><div className="profile-avatar">VK</div><div><strong>Demo Admin</strong><span>Preview account</span></div><b>⋯</b></div></div>
+      <div className="sidebar-bottom"><div className="sync-pill"><span className={serverState === 'connected' ? 'online' : ''} /> {serverState === 'connected' ? 'Branch server connected' : serverState === 'checking' ? 'Connecting to branch…' : 'Demo preview · server offline'}</div><div className="profile"><div className="profile-avatar">VK</div><div><strong>Demo Admin</strong><span>Preview account</span></div><b>⋯</b></div></div>
     </aside>
     <main className="main">
       <header className="topbar"><div className="crumb"><button className="mobile-menu" onClick={() => setShowMenu(v => !v)} aria-label="Toggle menu">☰</button>Workspace <span>/</span> <strong>{view}</strong></div><div className="top-actions"><span className="demo-tag">INTERACTIVE DEMO</span><span className="today">{new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}</span><button className="circle" aria-label="Notifications">♧</button><div className="top-avatar">VK</div></div></header>
@@ -81,7 +122,7 @@ function App() {
       {notice && <div className="notice" role="status"><span>ⓘ</span>{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
       {view === 'Dashboard' && <><div className="summary-grid"><Stat label="ACTIVE VISITS" value={counts.active} detail="Patients in progress" icon="◫" tone="blue"/><Stat label="WAITING FOR VITALS" value={counts.vitals} detail="Ready for nurse" icon="♥" tone="sky"/><Stat label="WAITING FOR DOCTOR" value={counts.doctor} detail="In consultation queue" icon="✚" tone="amber"/><Stat label="AWAITING POS" value={counts.pos} detail="Consultation finished" icon="▤" tone="violet"/></div><div className="section-head"><div><h2>Live patient flow</h2><p>Track today's visits across every station.</p></div><button className="text-button" onClick={() => setView('Active chart')}>View active chart →</button></div></>}
       {(view === 'Dashboard' || view === 'Active chart' || view === 'Patients' || view === 'Vitals' || view === 'Consultations') ? <div className="panel"><div className="panel-top"><div><h3>{view === 'Patients' ? 'Patient list' : view === 'Vitals' ? 'Vitals queue' : view === 'Consultations' ? 'Consultation queue' : 'Today’s visits'}</h3><p>{visible.length} patients shown · Demo records</p></div><div className="filters"><input aria-label="Search patients" placeholder="⌕  Search name, MRN, phone..." value={search} onChange={e => setSearch(e.target.value)}/><select aria-label="Filter visits" value={filter} onChange={e => setFilter(e.target.value)}><option>All visits</option>{Object.keys(stageClass).map(s => <option key={s}>{s}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>VISIT</th><th>DOCTOR</th><th>ARRIVED</th><th>STATUS</th><th></th></tr></thead><tbody>{visible.map(p => <tr key={p.id}><td><div className="person"><span className="avatar">{initials(p.name)}</span><div><strong>{p.name}</strong><small>{p.mrn} · {p.phone}</small></div></div></td><td>{p.visit}</td><td>{p.doctor}</td><td>{p.time}</td><td><span className={`status ${stageClass[p.stage]}`}><i/>{p.stage}</span></td><td><button className="row-action" onClick={() => setSelected(p)}>Open →</button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No matching visits. Try another search or filter.</div>}</div></div> : <div className="panel placeholder"><span className="placeholder-icon">▤</span><h2>{view} workspace</h2><p>This area is planned. The first runnable slice focuses on the patient journey.</p></div>}
-      <div className="demo-foot">Prototype interface · Data stays in this browser session · No patient records are sent or stored</div>
+      <div className="demo-foot">Development preview · Do not enter real patient information · Staff sign-in is not implemented</div>
       </div>
     </main>
     {showRegistration && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowRegistration(false) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">RECEPTION</div><h2>Register a patient</h2><p>Create a demonstration visit in the vitals queue.</p></div><button onClick={() => setShowRegistration(false)} aria-label="Close">×</button></div><form onSubmit={register}><div className="form-grid"><label>First name<input name="firstName" required placeholder="First name" /></label><label>Last name<input name="lastName" required placeholder="Last name" /></label><label className="wide">Phone number<input name="phone" required pattern="0[1-9][0-9]{8}" placeholder="07XXXXXXXX" maxLength={10}/></label><label className="wide">Address<input name="address" required placeholder="Patient address" /></label><label className="wide">Assigned doctor<select name="doctor"><option>Dr. Fernando</option><option>Dr. Perera</option></select></label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowRegistration(false)}>Cancel</button><button className="primary" type="submit">Register & queue →</button></div></form></div></div>}

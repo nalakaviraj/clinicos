@@ -10,6 +10,7 @@
   },
   "scripts": {
     "dev": "npm run dev --workspace branch-web",
+    "branch:dev": "node apps/branch-server/server.mjs",
     "build": "npm run build --workspace branch-web",
     "desktop": "electron apps/desktop/main.mjs",
     "desktop:dev": "node scripts/desktop-dev.mjs",
@@ -17,6 +18,8 @@
     "test": "node --experimental-strip-types --test packages/clinic-domain/*.test.ts"
   },
   "dependencies": {
+    "@fastify/cors": "11.4.3",
+    "fastify": "5.12.8",
     "mysql2": "3.24.6"
   },
   "devDependencies": {
