@@ -2,16 +2,23 @@
   "name": "clinicos",
   "private": true,
   "type": "module",
-  "workspaces": ["apps/*"],
+  "workspaces": [
+    "apps/*"
+  ],
   "engines": {
     "node": ">=22.10.0"
   },
   "scripts": {
     "dev": "npm run dev --workspace branch-web",
     "build": "npm run build --workspace branch-web",
+    "desktop": "electron apps/desktop/main.mjs",
+    "desktop:dev": "node scripts/desktop-dev.mjs",
     "test": "node --experimental-strip-types --test packages/clinic-domain/*.test.ts"
   },
   "dependencies": {
     "mysql2": "3.24.6"
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
   }
 }

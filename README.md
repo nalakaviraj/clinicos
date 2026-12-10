@@ -23,6 +23,10 @@ This repository contains the starting product contract and first Clinic domain/p
 
 Run `npm install` and `npm run dev`, then open the local address printed by Vite (normally `http://127.0.0.1:5173/`). The branch dashboard, patient list, registration dialog and queue-stage controls are an **interactive UI demo**. Its sample records and changes exist only in browser memory and disappear on refresh. It is not connected to MySQL, authentication or the sync outbox yet. Use `npm run build` to verify the interface build.
 
+## Desktop client shell
+
+Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. An installer and the branch-server connection are later steps; this shell still uses the prototype's demo data.
+
 The first MySQL migration is [`db/001_clinic_visit_outbox.sql`](db/001_clinic_visit_outbox.sql). `applyVisitCommand` locks a branch visit and commits its state change with a pending outbox event in one database transaction. It supports Vitals completion, consultation completion, and a confirmed POS sale. A repeated confirmation for the same POS sale creates no second event. The integration test runs only when `CLINICOS_TEST_MYSQL_URL` points to a **fresh, disposable** MySQL database; it applies the migration itself.
 
 This slice does not yet include patient registration, authorization, HTTP endpoints, a sync worker, or a user interface. The outbox has no sender until that worker is built.
