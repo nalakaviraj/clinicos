@@ -43,6 +43,21 @@ function digestToken(token) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+async function getBranchTimezone() {
+  const [rows] = await pool.execute("SELECT timezone FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
+  return rows[0]?.timezone ?? process.env.CLINICOS_TIMEZONE ?? "Asia/Colombo";
+}
+
+function todayInTimezone(timezone) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function isCalendarDate(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+}
+
 async function provisionInitialAdmin() {
   const email = String(process.env.CLINICOS_ADMIN_EMAIL ?? "").trim().toLowerCase();
   const password = String(process.env.CLINICOS_ADMIN_PASSWORD ?? "");
@@ -212,9 +227,10 @@ app.get("/api/visits", async () => {
   const [rows] = await pool.execute(
     `SELECT v.id AS visitId, v.patient_id AS patientId, p.mrn, p.first_name AS firstName,
       p.last_name AS lastName, p.phone, p.assigned_doctor AS doctor, v.chart_number AS chartNumber,
-      v.queue_token AS queueToken, v.doctor_token AS doctorToken, v.status, v.created_at AS createdAt
+      v.queue_token AS queueToken, v.doctor_token AS doctorToken, v.status,
+      v.visit_date AS visitDate, v.created_at AS createdAt
      FROM clinic_visits v JOIN clinic_patients p ON p.id = v.patient_id
-     WHERE v.branch_id = ? AND p.branch_id = ? ORDER BY v.created_at DESC LIMIT 200`,
+     WHERE v.branch_id = ? AND p.branch_id = ? ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 200`,
     [branchId, branchId],
   );
   return rows;
@@ -461,7 +477,7 @@ app.get("/api/patients", async (request) => {
     `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
       p.assigned_doctor AS doctor, p.version, p.created_at AS createdAt,
       (SELECT COUNT(*) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS visitCount,
-      (SELECT MAX(v.created_at) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS lastVisitAt
+      (SELECT MAX(v.visit_date) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS lastVisitAt
      FROM clinic_patients p
      WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone))) > 0)
      ORDER BY p.updated_at DESC LIMIT 200`,
@@ -480,7 +496,7 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
   if (!patients[0]) return reply.code(404).send({ error: "Patient was not found at this branch." });
   const [visits] = await pool.execute(
     `SELECT v.id AS visitId, v.chart_number AS chartNumber, v.queue_token AS queueToken,
-      v.status, v.created_at AS createdAt, v.completed_at AS completedAt,
+      v.status, v.visit_date AS visitDate, v.created_at AS createdAt, v.completed_at AS completedAt,
       vt.height_cm AS heightCm, vt.weight_kg AS weightKg, vt.bp_systolic AS bpSystolic,
       vt.bp_diastolic AS bpDiastolic, vt.pulse, vt.temperature_c AS temperatureC,
       vt.spo2, vt.respiratory_rate AS respiratoryRate, vt.blood_sugar AS bloodSugar,
@@ -490,7 +506,7 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
      FROM clinic_visits v
      LEFT JOIN clinic_vitals vt ON vt.visit_id = v.id AND vt.branch_id = v.branch_id
      LEFT JOIN clinic_consultations c ON c.visit_id = v.id AND c.branch_id = v.branch_id
-     WHERE v.patient_id = ? AND v.branch_id = ? ORDER BY v.created_at DESC LIMIT 100`,
+     WHERE v.patient_id = ? AND v.branch_id = ? ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 100`,
     [request.params.patientId, branchId],
   );
   const consultationIds = visits.map((visit) => visit.consultationId).filter(Boolean);
@@ -577,6 +593,12 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
     return reply.code(400).send({ error: "Enter a first name, last name, address and assigned doctor within the allowed lengths." });
   }
   if (!/^0[1-9]\d{8}$/.test(phone)) return reply.code(400).send({ error: "Enter a valid Sri Lankan phone number in 0XXXXXXXXX format." });
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  const visitDate = String(body.visitDate ?? today).trim();
+  if (!isCalendarDate(visitDate) || visitDate > today) {
+    return reply.code(400).send({ error: "Visit date must be today or an earlier calendar date in this branch time zone." });
+  }
 
   const connection = await pool.getConnection();
   const patientId = randomUUID();
@@ -587,7 +609,7 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
   const chartNumber = `CH-${suffix}`;
   const queueToken = `V-${suffix.slice(0, 6)}`;
   const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor };
-  const visit = { id: visitId, patientId, branchId, chartNumber, queueToken, status: "WAITING_VITALS" };
+  const visit = { id: visitId, patientId, branchId, chartNumber, queueToken, visitDate, status: "WAITING_VITALS" };
 
   try {
     await connection.beginTransaction();
@@ -604,8 +626,8 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
       [patientId, branchId, mrn, firstName, lastName, phone, address, doctor],
     );
     await connection.execute(
-      "INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, version) VALUES (?, ?, ?, 'WAITING_VITALS', ?, ?, 1)",
-      [visitId, branchId, patientId, chartNumber, queueToken],
+      "INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, visit_date, version) VALUES (?, ?, ?, 'WAITING_VITALS', ?, ?, ?, 1)",
+      [visitId, branchId, patientId, chartNumber, queueToken, visitDate],
     );
     const payload = { type: "clinic.patient-registered", branchId, patient, visit };
     await connection.execute(
