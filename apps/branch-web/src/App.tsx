@@ -31,6 +31,7 @@ function App() {
   const [filter, setFilter] = useState('All visits')
   const [showRegistration, setShowRegistration] = useState(false)
   const [showVitals, setShowVitals] = useState(false)
+  const [showConsultation, setShowConsultation] = useState(false)
   const [selected, setSelected] = useState<Patient | null>(null)
   const [notice, setNotice] = useState('')
   const [showMenu, setShowMenu] = useState(false)
@@ -118,6 +119,37 @@ function App() {
       setServerState('offline'); setNotice('Could not reach the branch server. Vitals were not saved.')
     }
   }
+  async function saveConsultation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!selected) return
+    const form = new FormData(event.currentTarget)
+    const medicationName = String(form.get('medicationName') ?? '').trim()
+    const prescriptionItems = medicationName ? [{
+      medicationName, dose: form.get('dose'), frequency: form.get('frequency'),
+      durationDays: Number(form.get('durationDays')), quantity: Number(form.get('quantity')),
+      instructions: form.get('instructions'),
+    }] : []
+    const payload = {
+      history: form.get('history'), examination: form.get('examination'), diagnosis: form.get('diagnosis'),
+      treatmentPlan: form.get('treatmentPlan'), followUpDate: form.get('followUpDate'),
+      prescriptionNotes: form.get('prescriptionNotes'), requiresPosConfirmation: form.get('requiresPosConfirmation') === 'on',
+      prescriptionItems,
+    }
+    try {
+      const response = await fetch(`${branchApi}/api/visits/${selected.id}/consultation`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      })
+      const result = await response.json()
+      if (!response.ok) { setNotice(result.error ?? 'Consultation could not be saved.'); return }
+      const stage: Stage = result.status === 'AWAITING_POS' ? 'Awaiting POS' : 'Completed'
+      const updated = { ...selected, stage }
+      setPatients(list => list.map(p => p.id === selected.id ? updated : p))
+      setSelected(updated); setShowConsultation(false)
+      setNotice(stage === 'Awaiting POS' ? 'Consultation saved. Visit is waiting for POS.' : 'No-charge consultation saved and visit completed.')
+    } catch {
+      setServerState('offline'); setNotice('Could not reach the branch server. Consultation was not saved.')
+    }
+  }
   const title = view === 'Dashboard' ? 'Good morning, Viraj' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : `Manage ${view.toLowerCase()} at this branch.`
   return <div className="app-shell">
@@ -137,8 +169,9 @@ function App() {
       </div>
     </main>
     {showRegistration && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowRegistration(false) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">RECEPTION</div><h2>Register a patient</h2><p>Create a demonstration visit in the vitals queue.</p></div><button onClick={() => setShowRegistration(false)} aria-label="Close">×</button></div><form onSubmit={register}><div className="form-grid"><label>First name<input name="firstName" required placeholder="First name" /></label><label>Last name<input name="lastName" required placeholder="Last name" /></label><label className="wide">Phone number<input name="phone" required pattern="0[1-9][0-9]{8}" placeholder="07XXXXXXXX" maxLength={10}/></label><label className="wide">Address<input name="address" required placeholder="Patient address" /></label><label className="wide">Assigned doctor<select name="doctor"><option>Dr. Fernando</option><option>Dr. Perera</option></select></label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowRegistration(false)}>Cancel</button><button className="primary" type="submit">Register & queue →</button></div></form></div></div>}
-    {selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setSelected(null) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VISIT {selected.visit}</div><h2>{selected.name}</h2><p>{selected.mrn} · {selected.phone}</p></div><button onClick={() => setSelected(null)} aria-label="Close">×</button></div><div className="visit-detail"><div><small>CURRENT STAGE</small><span className={`status ${stageClass[selected.stage]}`}><i/>{selected.stage}</span></div><div><small>ASSIGNED DOCTOR</small><strong>{selected.doctor}</strong></div><div><small>ARRIVAL</small><strong>{selected.time}</strong></div></div><p className="dialog-note">Development preview. Do not enter real patient information.</p><div className="dialog-actions"><button className="secondary" onClick={() => setSelected(null)}>Close</button>{selected.stage === 'Waiting for vitals' && serverState === 'connected' && <button className="primary" onClick={() => setShowVitals(true)}>Record vitals →</button>}</div></div></div>}
+    {selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setSelected(null) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VISIT {selected.visit}</div><h2>{selected.name}</h2><p>{selected.mrn} · {selected.phone}</p></div><button onClick={() => setSelected(null)} aria-label="Close">×</button></div><div className="visit-detail"><div><small>CURRENT STAGE</small><span className={`status ${stageClass[selected.stage]}`}><i/>{selected.stage}</span></div><div><small>ASSIGNED DOCTOR</small><strong>{selected.doctor}</strong></div><div><small>ARRIVAL</small><strong>{selected.time}</strong></div></div><p className="dialog-note">Development preview. Do not enter real patient information.</p><div className="dialog-actions"><button className="secondary" onClick={() => setSelected(null)}>Close</button>{selected.stage === 'Waiting for vitals' && serverState === 'connected' && <button className="primary" onClick={() => setShowVitals(true)}>Record vitals →</button>}{selected.stage === 'Waiting for doctor' && serverState === 'connected' && <button className="primary" onClick={() => setShowConsultation(true)}>Open consultation →</button>}</div></div></div>}
     {showVitals && selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowVitals(false) }}><div className="dialog"><div className="dialog-head"><div><div className="eyebrow">VITALS · {selected.visit}</div><h2>Record measurements</h2><p>{selected.name} · Branch development server</p></div><button onClick={() => setShowVitals(false)} aria-label="Close">×</button></div><form onSubmit={saveVitals}><div className="form-grid"><label>Height (cm)<input name="heightCm" type="number" min="0.1" step="0.1" required /></label><label>Weight (kg)<input name="weightKg" type="number" min="0.1" step="0.1" required /></label><label>Systolic BP<input name="bpSystolic" type="number" min="1" required /></label><label>Diastolic BP<input name="bpDiastolic" type="number" min="1" required /></label><label>Pulse (bpm)<input name="pulse" type="number" min="1" required /></label><label>SpO2 (%)<input name="spo2" type="number" min="1" required /></label><label>Temperature (°F)<input name="temperatureF" type="number" min="0.1" step="0.1" required /></label><label>Respiratory rate<input name="respRate" type="number" min="1" /></label><label>Blood sugar<input name="bloodSugar" type="number" min="0.1" step="0.1" /></label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowVitals(false)}>Cancel</button><button className="primary" type="submit">Save & send to doctor →</button></div></form></div></div>}
+    {showConsultation && selected && <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) setShowConsultation(false) }}><div className="dialog consultation-dialog"><div className="dialog-head"><div><div className="eyebrow">DOCTOR · {selected.visit}</div><h2>Complete consultation</h2><p>{selected.name} · Branch development server</p></div><button onClick={() => setShowConsultation(false)} aria-label="Close">×</button></div><form onSubmit={saveConsultation}><div className="form-grid consultation-grid"><label className="wide">History<textarea name="history" rows={3} maxLength={5000} /></label><label className="wide">Examination<textarea name="examination" rows={3} maxLength={5000} /></label><label className="wide">Diagnosis<textarea name="diagnosis" rows={2} maxLength={500} /></label><label className="wide">Treatment plan<textarea name="treatmentPlan" rows={3} maxLength={5000} /></label><label>Follow-up date<input name="followUpDate" type="date" /></label><label className="wide">Prescription notes<textarea name="prescriptionNotes" rows={2} maxLength={5000} /></label><div className="wide medicine-section"><strong>Prescription item · optional</strong><span>Medication catalogue lookup and POS stock checks will be connected in a later step.</span></div><label className="wide">Medicine name<input name="medicationName" maxLength={180} placeholder="Type medicine name" /></label><label>Dose<input name="dose" maxLength={120} placeholder="e.g. 500 mg" /></label><label>Frequency<input name="frequency" maxLength={120} placeholder="e.g. twice daily" /></label><label>Duration (days)<input name="durationDays" type="number" min="1" step="1" /></label><label>Quantity<input name="quantity" type="number" min="1" step="1" /></label><label className="wide">Instructions<input name="instructions" maxLength={500} placeholder="e.g. after meals" /></label><label className="wide check-label"><input name="requiresPosConfirmation" type="checkbox" defaultChecked /> Send prescription and bill to POS for confirmation</label></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setShowConsultation(false)}>Cancel</button><button className="primary" type="submit">Save consultation →</button></div></form></div></div>}
   </div>
 }
 function Stat({label,value,detail,icon,tone}:{label:string;value:number;detail:string;icon:string;tone:string}){return <div className="stat"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}<span>↗</span></div><div className="stat-detail">{detail}</div></div>}

@@ -101,6 +101,90 @@ app.post("/api/visits/:visitId/vitals", async (request, reply) => {
   }
 });
 
+app.post("/api/visits/:visitId/consultation", async (request, reply) => {
+  const body = request.body ?? {};
+  const text = (key, max) => String(body[key] ?? "").trim().slice(0, max) || null;
+  const followUpDate = body.followUpDate ? String(body.followUpDate) : null;
+  const requiresPos = body.requiresPosConfirmation !== false && body.requiresPosConfirmation !== "false";
+  let items = body.prescriptionItems;
+  if (typeof items === "string") {
+    try { items = JSON.parse(items); } catch { return reply.code(400).send({ error: "Prescription items are invalid." }); }
+  }
+  if (!Array.isArray(items)) items = [];
+  if (items.length > 50) return reply.code(400).send({ error: "A consultation can contain at most 50 prescription items." });
+  const normalizedItems = items.map((item) => ({
+    medicationName: String(item?.medicationName ?? "").trim(), dose: String(item?.dose ?? "").trim(),
+    frequency: String(item?.frequency ?? "").trim(), durationDays: Number(item?.durationDays),
+    quantity: Number(item?.quantity), instructions: String(item?.instructions ?? "").trim(),
+  }));
+  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500)) {
+    return reply.code(400).send({ error: "Each medicine needs a name, dose, frequency, positive whole-day duration and positive whole-number quantity." });
+  }
+  if (normalizedItems.length > 0 && !requiresPos) {
+    return reply.code(400).send({ error: "A visit with prescribed medicines must be sent to POS for billing confirmation." });
+  }
+  if (followUpDate && (!/^\d{4}-\d{2}-\d{2}$/.test(followUpDate) || Number.isNaN(Date.parse(`${followUpDate}T00:00:00Z`)) || new Date(`${followUpDate}T00:00:00Z`).toISOString().slice(0, 10) !== followUpDate)) {
+    return reply.code(400).send({ error: "Follow-up date must be a valid calendar date." });
+  }
+
+  const visitId = String(request.params.visitId);
+  const connection = await pool.getConnection();
+  const consultationId = randomUUID();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT id, status, version FROM clinic_visits WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [visitId, branchId],
+    );
+    const visit = rows[0];
+    if (!visit) {
+      await connection.rollback();
+      return reply.code(404).send({ error: "Visit was not found at this branch." });
+    }
+    if (visit.status !== "WAITING_DOCTOR") {
+      const [existing] = await connection.execute("SELECT id FROM clinic_consultations WHERE visit_id = ? AND branch_id = ?", [visitId, branchId]);
+      if (existing[0]) {
+        await connection.commit();
+        return reply.code(200).send({ consultationId: existing[0].id, visitId, status: visit.status, idempotent: true });
+      }
+      await connection.rollback();
+      return reply.code(409).send({ error: "Visit is not waiting for a doctor." });
+    }
+
+    const status = requiresPos ? "AWAITING_POS" : "COMPLETED";
+    const completedAt = requiresPos ? null : new Date().toISOString();
+    const nextVersion = Number(visit.version) + 1;
+    await connection.execute(
+      `INSERT INTO clinic_consultations (id, visit_id, branch_id, history, examination, diagnosis, treatment_plan, follow_up_date, prescription_notes, requires_pos_confirmation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [consultationId, visitId, branchId, text("history", 5000), text("examination", 5000), text("diagnosis", 500), text("treatmentPlan", 5000), followUpDate, text("prescriptionNotes", 5000), requiresPos],
+    );
+    for (const item of normalizedItems) {
+      await connection.execute(
+        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null],
+      );
+    }
+    await connection.execute(
+      "UPDATE clinic_visits SET status = ?, completed_at = ?, version = ? WHERE id = ? AND branch_id = ?",
+      [status, completedAt, nextVersion, visitId, branchId],
+    );
+    const event = { visitId, branchId, version: nextVersion, consultationId, status, requiresPosConfirmation: requiresPos, consultation: body };
+    await connection.execute(
+      "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.consultation-saved', ?)",
+      [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
+    );
+    await connection.commit();
+    return reply.code(201).send({ consultationId, visitId, status, version: nextVersion });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Consultation save failed");
+    return reply.code(500).send({ error: "Consultation could not be saved. Please retry." });
+  } finally {
+    connection.release();
+  }
+});
+
 app.post("/api/patients", async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
