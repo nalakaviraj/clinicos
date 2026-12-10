@@ -1,7 +1,8 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import mysql from "mysql2/promise";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 
 const branchId = process.env.CLINICOS_BRANCH_ID;
 const mysqlUrl = process.env.CLINICOS_MYSQL_URL;
@@ -11,11 +12,175 @@ if (!branchId || !mysqlUrl) {
 
 const pool = mysql.createPool(mysqlUrl);
 const app = Fastify({ logger: true, bodyLimit: 32 * 1024 });
+const scryptAsync = promisify(scrypt);
+const sessionHours = 8;
+const loginAttempts = new Map();
 await app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)),
 });
 
+function publicUser(row) {
+  return { id: row.id, branchId: row.branch_id, email: row.email, fullName: row.full_name, role: row.role };
+}
+
+async function hashPassword(password) {
+  const salt = randomBytes(16);
+  const derived = await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+  return `scrypt$16384$8$1$${salt.toString("base64url")}$${derived.toString("base64url")}`;
+}
+
+async function verifyPassword(password, encoded) {
+  const [algorithm, n, r, p, saltText, hashText] = String(encoded ?? "").split("$");
+  if (algorithm !== "scrypt" || n !== "16384" || r !== "8" || p !== "1" || !saltText || !hashText) return false;
+  const expected = Buffer.from(hashText, "base64url");
+  const actual = await scryptAsync(password, Buffer.from(saltText, "base64url"), expected.length, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+const dummyPasswordHash = await hashPassword(randomBytes(32).toString("hex"));
+
+function digestToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+async function provisionInitialAdmin() {
+  const email = String(process.env.CLINICOS_ADMIN_EMAIL ?? "").trim().toLowerCase();
+  const password = String(process.env.CLINICOS_ADMIN_PASSWORD ?? "");
+  if (!email && !password) return;
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 12 || password.length > 200) {
+    throw new Error("Initial admin setup requires a valid CLINICOS_ADMIN_EMAIL and a 12–200 character CLINICOS_ADMIN_PASSWORD.");
+  }
+  const [rows] = await pool.execute("SELECT id FROM clinic_users WHERE branch_id = ? LIMIT 1", [branchId]);
+  if (rows.length) return;
+  const id = randomUUID();
+  const fullName = String(process.env.CLINICOS_ADMIN_NAME ?? "Branch Administrator").trim().slice(0, 160) || "Branch Administrator";
+  await pool.execute(
+    "INSERT INTO clinic_users (id, branch_id, email, full_name, role, password_hash) VALUES (?, ?, ?, ?, 'admin', ?)",
+    [id, branchId, email, fullName, await hashPassword(password)],
+  );
+  app.log.warn({ branchId }, "Initial ClinicOS administrator was provisioned; remove setup credentials from the server environment.");
+}
+
+await provisionInitialAdmin();
+
+app.addHook("preHandler", async (request, reply) => {
+  const path = request.url.split("?")[0];
+  if (!path.startsWith("/api/") || path === "/api/health" || path === "/api/auth/login") return;
+  const match = /^Bearer\s+([A-Za-z0-9_-]{40,100})$/.exec(String(request.headers.authorization ?? ""));
+  if (!match) return reply.code(401).send({ error: "Sign in to continue." });
+  const tokenHash = digestToken(match[1]);
+  const [rows] = await pool.execute(
+    `SELECT u.id, u.branch_id, u.email, u.full_name, u.role
+     FROM clinic_sessions s JOIN clinic_users u ON u.id = s.user_id AND u.branch_id = s.branch_id
+     WHERE s.token_hash = ? AND s.branch_id = ? AND s.expires_at > CURRENT_TIMESTAMP(3) AND u.active = TRUE LIMIT 1`,
+    [tokenHash, branchId],
+  );
+  if (!rows[0]) return reply.code(401).send({ error: "Your session has expired. Sign in again." });
+  request.auth = publicUser(rows[0]);
+  request.sessionTokenHash = tokenHash;
+});
+
+const requireRoles = (...roles) => async (request, reply) => {
+  if (!roles.includes(request.auth?.role)) return reply.code(403).send({ error: "You do not have permission to do this." });
+};
+
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
+
+app.post("/api/auth/login", async (request, reply) => {
+  const email = String(request.body?.email ?? "").trim().toLowerCase();
+  const password = String(request.body?.password ?? "");
+  if (email.length > 254 || !email || !password || password.length > 200) {
+    return reply.code(400).send({ error: "Enter your email and password." });
+  }
+  const rateKey = `${request.ip}:${email}`;
+  const now = Date.now();
+  const attempt = loginAttempts.get(rateKey);
+  if (attempt && attempt.resetAt > now && attempt.count >= 8) {
+    return reply.code(429).send({ error: "Too many sign-in attempts. Wait 10 minutes and try again." });
+  }
+  const [rows] = await pool.execute(
+    "SELECT id, branch_id, email, full_name, role, password_hash FROM clinic_users WHERE branch_id = ? AND email = ? AND active = TRUE LIMIT 1",
+    [branchId, email],
+  );
+  const valid = await verifyPassword(password, rows[0]?.password_hash ?? dummyPasswordHash);
+  if (!rows[0] || !valid) {
+    if (!attempt || attempt.resetAt <= now) loginAttempts.set(rateKey, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    else attempt.count++;
+    return reply.code(401).send({ error: "Email or password is incorrect." });
+  }
+  loginAttempts.delete(rateKey);
+  const token = randomBytes(32).toString("base64url");
+  await pool.execute(
+    `INSERT INTO clinic_sessions (token_hash, user_id, branch_id, expires_at) VALUES (?, ?, ?, DATE_ADD(CURRENT_TIMESTAMP(3), INTERVAL ${sessionHours} HOUR))`,
+    [digestToken(token), rows[0].id, branchId],
+  );
+  return { token, expiresInSeconds: sessionHours * 60 * 60, user: publicUser(rows[0]) };
+});
+
+app.get("/api/auth/me", async (request) => ({ user: request.auth }));
+
+app.post("/api/auth/logout", async (request, reply) => {
+  await pool.execute("DELETE FROM clinic_sessions WHERE token_hash = ? AND branch_id = ?", [request.sessionTokenHash, branchId]);
+  return reply.code(204).send();
+});
+
+app.get("/api/auth/users", { preHandler: [requireRoles("admin")] }, async () => {
+  const [rows] = await pool.execute(
+    "SELECT id, branch_id, email, full_name, role, active FROM clinic_users WHERE branch_id = ? ORDER BY full_name",
+    [branchId],
+  );
+  return rows.map((row) => ({ ...publicUser(row), active: Boolean(row.active) }));
+});
+
+app.post("/api/auth/users", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const email = String(request.body?.email ?? "").trim().toLowerCase();
+  const fullName = String(request.body?.fullName ?? "").trim();
+  const role = String(request.body?.role ?? "");
+  const password = String(request.body?.password ?? "");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || !fullName || fullName.length > 160 || !["receptionist", "doctor", "admin"].includes(role) || password.length < 12 || password.length > 200) {
+    return reply.code(400).send({ error: "Enter a valid email, name, role, and password of at least 12 characters." });
+  }
+  const id = randomUUID();
+  try {
+    await pool.execute(
+      "INSERT INTO clinic_users (id, branch_id, email, full_name, role, password_hash) VALUES (?, ?, ?, ?, ?, ?)",
+      [id, branchId, email, fullName, role, await hashPassword(password)],
+    );
+    return reply.code(201).send({ id, branchId, email, fullName, role, active: true });
+  } catch (error) {
+    if (error.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A user with this email already exists at this branch." });
+    request.log.error({ err: error }, "Staff account creation failed");
+    return reply.code(500).send({ error: "Staff account could not be created." });
+  }
+});
+
+app.patch("/api/auth/users/:userId", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const role = request.body?.role === undefined ? null : String(request.body.role);
+  const active = request.body?.active === undefined ? null : request.body.active === true;
+  const password = request.body?.password === undefined ? null : String(request.body.password);
+  if ((role !== null && !["receptionist", "doctor", "admin"].includes(role)) || (password !== null && (password.length < 12 || password.length > 200))) {
+    return reply.code(400).send({ error: "Role is invalid or password must be at least 12 characters." });
+  }
+  const [rows] = await pool.execute("SELECT id, role, active FROM clinic_users WHERE id = ? AND branch_id = ? LIMIT 1", [request.params.userId, branchId]);
+  if (!rows[0]) return reply.code(404).send({ error: "Staff account was not found at this branch." });
+  if (request.body?.active !== undefined && typeof request.body.active !== "boolean") {
+    return reply.code(400).send({ error: "Active state must be true or false." });
+  }
+  if (rows[0].role === "admin" && rows[0].active && (active === false || (role !== null && role !== "admin"))) {
+    const [admins] = await pool.execute("SELECT COUNT(*) AS total FROM clinic_users WHERE branch_id = ? AND role = 'admin' AND active = TRUE", [branchId]);
+    if (Number(admins[0].total) <= 1) return reply.code(409).send({ error: "The branch must keep at least one active administrator." });
+  }
+  const updates = [];
+  const values = [];
+  if (role !== null) { updates.push("role = ?"); values.push(role); }
+  if (active !== null) { updates.push("active = ?"); values.push(active); }
+  if (password !== null) { updates.push("password_hash = ?"); values.push(await hashPassword(password)); }
+  if (!updates.length) return reply.code(400).send({ error: "Provide a role, active state, or new password." });
+  values.push(request.params.userId, branchId);
+  await pool.execute(`UPDATE clinic_users SET ${updates.join(", ")} WHERE id = ? AND branch_id = ?`, values);
+  if (active === false || password !== null) await pool.execute("DELETE FROM clinic_sessions WHERE user_id = ? AND branch_id = ?", [request.params.userId, branchId]);
+  return { id: request.params.userId, updated: true };
+});
 
 app.get("/api/visits", async () => {
   const [rows] = await pool.execute(
@@ -29,7 +194,7 @@ app.get("/api/visits", async () => {
   return rows;
 });
 
-app.post("/api/visits/:visitId/vitals", async (request, reply) => {
+app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionist", "doctor", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
   const positive = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
   const integer = (value) => Number.isInteger(Number(value)) && Number(value) > 0;
@@ -101,7 +266,7 @@ app.post("/api/visits/:visitId/vitals", async (request, reply) => {
   }
 });
 
-app.post("/api/visits/:visitId/consultation", async (request, reply) => {
+app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("doctor", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
   const text = (key, max) => String(body[key] ?? "").trim().slice(0, max) || null;
   const followUpDate = body.followUpDate ? String(body.followUpDate) : null;
@@ -186,7 +351,7 @@ app.post("/api/visits/:visitId/consultation", async (request, reply) => {
 });
 
 // POS reads this queue to create its own sale; no POS tables live in the Clinic schema.
-app.get("/api/pos/handoffs", async () => {
+app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin")] }, async () => {
   const [handoffs] = await pool.execute(
     `SELECT v.id AS visitId, v.branch_id AS branchId, v.chart_number AS chartNumber,
       p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
@@ -218,7 +383,7 @@ app.get("/api/pos/handoffs", async () => {
 });
 
 // The POS service posts its committed sale ID here. Retries are safe for the same sale.
-app.post("/api/visits/:visitId/pos-sale", async (request, reply) => {
+app.post("/api/visits/:visitId/pos-sale", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
   const saleId = String(request.body?.saleId ?? "").trim();
   if (!saleId || saleId.length > 100) return reply.code(400).send({ error: "A POS sale ID of 1–100 characters is required." });
   const visitId = String(request.params.visitId);
@@ -264,7 +429,7 @@ app.post("/api/visits/:visitId/pos-sale", async (request, reply) => {
   }
 });
 
-app.post("/api/patients", async (request, reply) => {
+app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
   const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
