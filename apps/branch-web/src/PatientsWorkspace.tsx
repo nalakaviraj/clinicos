@@ -1,0 +1,84 @@
+import { useEffect, useState, type FormEvent } from 'react'
+
+type PatientRow = { id: string; mrn: string; firstName: string; lastName: string; phone: string; doctor: string; version: number; visitCount: number; lastVisitAt: string | null }
+type PatientRecord = PatientRow & { branchId: string; address: string; createdAt: string }
+type ChartVisit = {
+  visitId: string; chartNumber: string; status: string; createdAt: string; diagnosis: string | null; history: string | null;
+  examination: string | null; treatmentPlan: string | null; followUpDate: string | null; prescriptionNotes: string | null;
+  heightCm: number | null; weightKg: number | null; bpSystolic: number | null; bpDiastolic: number | null;
+  pulse: number | null; temperatureC: number | null; spo2: number | null; respiratoryRate: number | null; bloodSugar: number | null;
+  prescriptionItems: { medicationName: string; dose: string; frequency: string; durationDays: number; quantity: number; instructions: string | null }[]
+}
+type Chart = { patient: PatientRecord; visits: ChartVisit[] }
+
+export default function PatientsWorkspace({ api, token, canEdit, timezone }: { api: string; token: string; canEdit: boolean; timezone: string }) {
+  const [query, setQuery] = useState('')
+  const [patients, setPatients] = useState<PatientRow[]>([])
+  const [loading, setLoading] = useState(true)
+  const [chart, setChart] = useState<Chart | null>(null)
+  const [chartBusy, setChartBusy] = useState(false)
+  const [editing, setEditing] = useState(false)
+  const [notice, setNotice] = useState('')
+
+  useEffect(() => {
+    let active = true
+    const timer = setTimeout(async () => {
+      setLoading(true); setNotice('')
+      try {
+        const response = await fetch(`${api}/api/patients?q=${encodeURIComponent(query)}`, { headers: { Authorization: `Bearer ${token}` } })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error ?? 'Patient records could not be loaded.')
+        if (active) setPatients(result)
+      } catch (error) { if (active) setNotice(error instanceof Error ? error.message : 'Patient records could not be loaded.') }
+      finally { if (active) setLoading(false) }
+    }, 180)
+    return () => { active = false; clearTimeout(timer) }
+  }, [api, token, query])
+
+  async function openChart(patientId: string) {
+    setChartBusy(true); setNotice('')
+    try {
+      const response = await fetch(`${api}/api/patients/${patientId}/chart`, { headers: { Authorization: `Bearer ${token}` } })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error ?? 'Patient chart could not be loaded.')
+      setChart(result); setEditing(false)
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient chart could not be loaded.') }
+    finally { setChartBusy(false) }
+  }
+
+  async function savePatient(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!chart) return
+    const form = new FormData(event.currentTarget)
+    const payload = Object.fromEntries(form.entries())
+    try {
+      const response = await fetch(`${api}/api/patients/${chart.patient.id}`, {
+        method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error ?? 'Patient details could not be saved.')
+      setNotice('Patient details updated and change recorded.')
+      setEditing(false)
+      await openChart(chart.patient.id)
+      setPatients(items => items.map(item => item.id === result.patient.id ? { ...item, ...result.patient } : item))
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient details could not be saved.') }
+  }
+
+  return <>
+    <div className="panel patient-directory"><div className="panel-top"><div><h3>Patient records</h3><p>{loading ? 'Searching…' : `${patients.length} patients shown`}</p></div><input className="patient-search" aria-label="Search patient records" placeholder="Search name, MRN, or phone" value={query} onChange={event => setQuery(event.target.value)} /></div>
+      {notice && !chart && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
+      <div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>MRN</th><th>PHONE</th><th>VISITS</th><th>LAST VISIT</th><th></th></tr></thead><tbody>{patients.map(patient => <tr key={patient.id}><td><strong>{patient.firstName} {patient.lastName}</strong></td><td>{patient.mrn}</td><td>{patient.phone}</td><td>{patient.visitCount}</td><td>{patient.lastVisitAt ? new Date(patient.lastVisitAt).toLocaleDateString('en-GB', { timeZone: timezone, day: 'numeric', month: 'short', year: 'numeric' }) : '—'}</td><td><button className="row-action" onClick={() => void openChart(patient.id)}>{chartBusy ? 'Loading…' : 'Open chart →'}</button></td></tr>)}</tbody></table>{!loading && patients.length === 0 && <div className="empty">No patient records match this search.</div>}</div>
+    </div>
+    {chart && <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) { setChart(null); setEditing(false) } }}><div className="dialog patient-chart-dialog"><div className="dialog-head"><div><div className="eyebrow">PATIENT CHART · {chart.patient.mrn}</div><h2>{chart.patient.firstName} {chart.patient.lastName}</h2><p>{chart.patient.phone} · {chart.visits.length} visits recorded</p></div><button onClick={() => { setChart(null); setEditing(false) }} aria-label="Close">×</button></div>
+      {notice && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
+      <div className="chart-body">{editing ? <form onSubmit={savePatient}><div className="settings-form-grid chart-edit-grid"><label>First name<input name="firstName" defaultValue={chart.patient.firstName} required maxLength={100} /></label><label>Last name<input name="lastName" defaultValue={chart.patient.lastName} required maxLength={100} /></label><label>Phone<input name="phone" defaultValue={chart.patient.phone} required pattern="0[1-9][0-9]{8}" maxLength={10} /></label><label>Assigned doctor<input name="doctor" defaultValue={chart.patient.doctor} required maxLength={160} /></label><label className="wide">Address<input name="address" defaultValue={chart.patient.address} required maxLength={500} /></label><input type="hidden" name="expectedVersion" value={chart.patient.version} /></div><div className="dialog-actions"><button type="button" className="secondary" onClick={() => setEditing(false)}>Cancel</button><button type="submit" className="primary">Save patient</button></div></form> : <>
+        <div className="chart-overview"><div><small>ADDRESS</small><strong>{chart.patient.address}</strong></div><div><small>ASSIGNED DOCTOR</small><strong>{chart.patient.doctor}</strong></div><div><small>REGISTERED</small><strong>{new Date(chart.patient.createdAt).toLocaleDateString('en-GB', { timeZone: timezone })}</strong></div></div>
+        {canEdit && <div className="chart-toolbar"><button className="secondary" onClick={() => { setNotice(''); setEditing(true) }}>Edit patient details</button></div>}
+        <div className="chart-history"><h3>Visit history</h3>{chart.visits.length === 0 ? <div className="empty">No visits recorded.</div> : chart.visits.map(visit => <article className="chart-visit" key={visit.visitId}><div className="chart-visit-head"><div><strong>{new Date(visit.createdAt).toLocaleString('en-GB', { timeZone: timezone, dateStyle: 'medium', timeStyle: 'short' })}</strong><small>{visit.chartNumber} · {visit.status.replaceAll('_', ' ')}</small></div>{visit.diagnosis && <span className="chart-diagnosis">{visit.diagnosis}</span>}</div>
+          {(visit.heightCm || visit.weightKg || visit.bpSystolic || visit.pulse || visit.temperatureC || visit.spo2) && <div className="chart-vitals"><span>Height {visit.heightCm ?? '—'} cm</span><span>Weight {visit.weightKg ?? '—'} kg</span><span>BP {visit.bpSystolic ?? '—'}/{visit.bpDiastolic ?? '—'}</span><span>Pulse {visit.pulse ?? '—'}</span><span>Temp {visit.temperatureC ?? '—'} °C</span><span>SpO2 {visit.spo2 ?? '—'}%</span></div>}
+          {visit.history && <div className="chart-text"><b>History</b><p>{visit.history}</p></div>}{visit.examination && <div className="chart-text"><b>Examination</b><p>{visit.examination}</p></div>}{visit.treatmentPlan && <div className="chart-text"><b>Treatment plan</b><p>{visit.treatmentPlan}</p></div>}{visit.prescriptionNotes && <div className="chart-text"><b>Prescription notes</b><p>{visit.prescriptionNotes}</p></div>}
+          {visit.prescriptionItems.length > 0 && <div className="chart-prescriptions"><b>Prescribed items</b>{visit.prescriptionItems.map((item, index) => <p key={`${visit.visitId}-${index}`}>{item.medicationName} · {item.dose} · {item.frequency} · {item.durationDays} days · Qty {item.quantity}{item.instructions ? ` · ${item.instructions}` : ''}</p>)}</div>}
+        </article>)}</div>
+      </>}</div></div></div>}
+  </>
+}

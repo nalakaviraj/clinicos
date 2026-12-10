@@ -455,6 +455,116 @@ app.post("/api/visits/:visitId/pos-sale", { preHandler: [requireRoles("reception
   }
 });
 
+app.get("/api/patients", async (request) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const [rows] = await pool.execute(
+    `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
+      p.assigned_doctor AS doctor, p.version, p.created_at AS createdAt,
+      (SELECT COUNT(*) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS visitCount,
+      (SELECT MAX(v.created_at) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS lastVisitAt
+     FROM clinic_patients p
+     WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone))) > 0)
+     ORDER BY p.updated_at DESC LIMIT 200`,
+    [branchId, query, query],
+  );
+  return rows;
+});
+
+app.get("/api/patients/:patientId/chart", async (request, reply) => {
+  const [patients] = await pool.execute(
+    `SELECT id, branch_id AS branchId, mrn, first_name AS firstName, last_name AS lastName,
+      phone, address, assigned_doctor AS doctor, version, created_at AS createdAt
+     FROM clinic_patients WHERE id = ? AND branch_id = ? LIMIT 1`,
+    [request.params.patientId, branchId],
+  );
+  if (!patients[0]) return reply.code(404).send({ error: "Patient was not found at this branch." });
+  const [visits] = await pool.execute(
+    `SELECT v.id AS visitId, v.chart_number AS chartNumber, v.queue_token AS queueToken,
+      v.status, v.created_at AS createdAt, v.completed_at AS completedAt,
+      vt.height_cm AS heightCm, vt.weight_kg AS weightKg, vt.bp_systolic AS bpSystolic,
+      vt.bp_diastolic AS bpDiastolic, vt.pulse, vt.temperature_c AS temperatureC,
+      vt.spo2, vt.respiratory_rate AS respiratoryRate, vt.blood_sugar AS bloodSugar,
+      c.id AS consultationId, c.history, c.examination, c.diagnosis,
+      c.treatment_plan AS treatmentPlan, c.follow_up_date AS followUpDate,
+      c.prescription_notes AS prescriptionNotes
+     FROM clinic_visits v
+     LEFT JOIN clinic_vitals vt ON vt.visit_id = v.id AND vt.branch_id = v.branch_id
+     LEFT JOIN clinic_consultations c ON c.visit_id = v.id AND c.branch_id = v.branch_id
+     WHERE v.patient_id = ? AND v.branch_id = ? ORDER BY v.created_at DESC LIMIT 100`,
+    [request.params.patientId, branchId],
+  );
+  const consultationIds = visits.map((visit) => visit.consultationId).filter(Boolean);
+  let prescriptions = [];
+  if (consultationIds.length) {
+    const placeholders = consultationIds.map(() => "?").join(",");
+    const [items] = await pool.execute(
+      `SELECT consultation_id AS consultationId, medication_name AS medicationName, dose,
+        frequency, duration_days AS durationDays, quantity, instructions
+       FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
+      consultationIds,
+    );
+    prescriptions = items;
+  }
+  const prescriptionMap = new Map();
+  for (const item of prescriptions) {
+    const list = prescriptionMap.get(item.consultationId) ?? [];
+    list.push(item); prescriptionMap.set(item.consultationId, list);
+  }
+  return { patient: patients[0], visits: visits.map((visit) => ({ ...visit, prescriptionItems: prescriptionMap.get(visit.consultationId) ?? [] })) };
+});
+
+app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
+  const body = request.body ?? {};
+  const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
+  const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
+  const phone = String(body.phone ?? "").replace(/[\s()-]/g, "");
+  const address = String(body.address ?? "").trim();
+  const doctor = String(body.doctor ?? "").trim();
+  const expectedVersion = Number(body.expectedVersion);
+  if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !doctor || doctor.length > 160 || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
+    return reply.code(400).send({ error: "Enter valid patient details and the current record version." });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT id, branch_id, mrn, first_name AS firstName, last_name AS lastName, phone, address, assigned_doctor AS doctor, version FROM clinic_patients WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [request.params.patientId, branchId],
+    );
+    const patient = rows[0];
+    if (!patient) { await connection.rollback(); return reply.code(404).send({ error: "Patient was not found at this branch." }); }
+    if (Number(patient.version) !== expectedVersion) {
+      await connection.rollback();
+      return reply.code(409).send({ error: "This patient record changed. Reload it before saving your update." });
+    }
+    const [duplicates] = await connection.execute(
+      "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND id <> ? AND first_name = ? AND last_name = ? AND phone = ? LIMIT 1",
+      [branchId, patient.id, firstName, lastName, phone],
+    );
+    if (duplicates[0]) { await connection.rollback(); return reply.code(409).send({ error: `These details match another patient (${duplicates[0].mrn}). Review the patient list before saving.` }); }
+    const nextVersion = Number(patient.version) + 1;
+    const after = { ...patient, firstName, lastName, phone, address, doctor, version: nextVersion };
+    await connection.execute(
+      "UPDATE clinic_patients SET first_name = ?, last_name = ?, phone = ?, address = ?, assigned_doctor = ?, version = ? WHERE id = ? AND branch_id = ?",
+      [firstName, lastName, phone, address, doctor, nextVersion, patient.id, branchId],
+    );
+    await connection.execute(
+      "INSERT INTO clinic_patient_changes (id, patient_id, branch_id, actor_id, action, before_record, after_record) VALUES (?, ?, ?, ?, 'UPDATED', ?, ?)",
+      [randomUUID(), patient.id, branchId, request.auth.id, JSON.stringify(patient), JSON.stringify(after)],
+    );
+    await connection.execute(
+      "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, ?, 'clinic.patient-updated', ?)",
+      [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: after })],
+    );
+    await connection.commit();
+    return { patient: after };
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Patient update failed");
+    return reply.code(500).send({ error: "Patient details could not be saved." });
+  } finally { connection.release(); }
+});
+
 app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
@@ -481,6 +591,14 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
 
   try {
     await connection.beginTransaction();
+    const [duplicates] = await connection.execute(
+      "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND first_name = ? AND last_name = ? AND phone = ? LIMIT 1 FOR UPDATE",
+      [branchId, firstName, lastName, phone],
+    );
+    if (duplicates[0]) {
+      await connection.rollback();
+      return reply.code(409).send({ error: `Possible duplicate patient found (${duplicates[0].mrn}). Search the patient list before registering.` });
+    }
     await connection.execute(
       "INSERT INTO clinic_patients (id, branch_id, mrn, first_name, last_name, phone, address, assigned_doctor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       [patientId, branchId, mrn, firstName, lastName, phone, address, doctor],
@@ -493,6 +611,11 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, 1, 'clinic.patient-registered', ?)",
       [eventId, branchId, visitId, JSON.stringify(payload)],
+    );
+    const patientEvent = { type: "clinic.patient-registered", branchId, patient: { ...patient, version: 1 } };
+    await connection.execute(
+      "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, 1, 'clinic.patient-registered', ?)",
+      [randomUUID(), branchId, patientId, JSON.stringify(patientEvent)],
     );
     await connection.commit();
     return reply.code(201).send({ ...patient, ...visit, eventId });
