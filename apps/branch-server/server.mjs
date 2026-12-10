@@ -471,6 +471,32 @@ app.post("/api/visits/:visitId/pos-sale", { preHandler: [requireRoles("reception
   }
 });
 
+app.get("/api/vitals", async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to)) {
+    return reply.code(400).send({ error: "Choose a valid date range." });
+  }
+  const [rows] = await pool.execute(
+    `SELECT vt.id AS vitalId, vt.created_at AS recordedAt, v.visit_date AS visitDate,
+      v.id AS visitId, v.chart_number AS chartNumber, v.status,
+      p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
+      p.assigned_doctor AS doctor, vt.height_cm AS heightCm, vt.weight_kg AS weightKg,
+      vt.bp_systolic AS bpSystolic, vt.bp_diastolic AS bpDiastolic, vt.pulse,
+      vt.temperature_c AS temperatureC, vt.spo2, vt.respiratory_rate AS respiratoryRate,
+      vt.blood_sugar AS bloodSugar
+     FROM clinic_vitals vt
+     JOIN clinic_visits v ON v.id = vt.visit_id AND v.branch_id = vt.branch_id
+     JOIN clinic_patients p ON p.id = v.patient_id AND p.branch_id = v.branch_id
+     WHERE vt.branch_id = ? AND (? = '' OR v.visit_date >= ?) AND (? = '' OR v.visit_date <= ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, v.chart_number))) > 0)
+     ORDER BY v.visit_date DESC, vt.created_at DESC LIMIT 200`,
+    [branchId, from, from, to, to, query, query],
+  );
+  return rows;
+});
+
 app.get("/api/patients", async (request) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const [rows] = await pool.execute(
