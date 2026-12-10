@@ -1,0 +1,55 @@
+# Build start: Clinic first, shared platform
+
+**Decision:** Build the new Clinic workflow first. The finished platform must also support POS-only and Clinic + POS installations. Clinic and POS are both full products; neither may require the other for its own core transactions.
+
+## Installation profiles
+
+| Profile | Installed capabilities | First-run setup |
+| --- | --- | --- |
+| Clinic | Clinic workflows and shared platform services | Branch, administrator, staff, clinical settings |
+| POS | POS workflows and shared platform services | Business, branch, administrator, products, register and invoice settings |
+| Clinic + POS | Both products and the optional medical-billing connector | Both setup flows, then branch mapping and handoff credentials |
+
+The installer should select modules before creating their schema and services. Turning a module off later must preserve its data. Removing stored clinical data is a separate explicit operation.
+
+## Boundary that guides the code
+
+**Shared platform:** branch identity, authentication, roles, audit, local server health, backup, updates, sync transport and installation setup.
+
+**Clinic:** patients, appointments, reception, vitals, consultations, prescriptions and clinical reports. Clinic owns its clinical records.
+
+**POS:** products, prices, stock, customers/suppliers, purchases, sales, payments, registers, returns, receipts and financial reports. POS owns its financial and inventory records.
+
+**Connector:** an optional, versioned contract that sends a clinical bill/prescription to POS and returns the confirmed POS outcome. Direct POS sales must work without it. Clinic must have an explicit state for a bill awaiting POS completion.
+
+These are **target boundaries**, not a claim that the current Next.js Clinic and Laravel Billing code already follow them. Their current behavior is mapped in the existing Atlantic workspace under `docs/clinicOS/`. These source-based maps will be migrated with source evidence when the new implementation begins.
+
+## First Clinic build slice
+
+Build one end-to-end branch workflow in this order:
+
+1. Install and bind one branch server; create an administrator and staff roles.
+2. Register or find a patient with the existing required fields, matching rules and duplicate handling documented.
+3. Move the patient through reception and vitals into a doctor consultation.
+4. Save consultation and prescription locally in one consistent operation.
+5. Show the visit as **awaiting billing** when a charge must go to POS; confirm completion only after a POS outcome. For a Clinic-only profile, define the no-POS completion path explicitly.
+6. Write the clinical change and its branch-to-remote sync event atomically; show pending, delivered and blocked status.
+7. Reconnect after an internet outage and prove the remote copy matches the local source without duplicate patients or visits.
+
+Start with a **workflow/validation catalogue** for these actions before changing forms. Each row must include actor, input, validation, permission, record changes, status transition, external message, failure behavior and acceptance example. Verify the catalogue against the running application and staff practice.
+
+## Remote Clinic rule
+
+The branch server is the writer for branch-owned clinical work. The remote system receives authenticated, versioned branch events and acknowledges only after committing them. Remote dashboards show source branch, last received time and pending/conflict state. Remote attempts to change branch-owned work require a command and branch confirmation; the current remote interface must not silently become a second independent writer.
+
+## Milestone gates
+
+| Gate | Evidence required |
+| --- | --- |
+| C1: Workflow contract | Clinic fields, validations, permissions and state transitions reviewed against current forms and sample cases |
+| C2: Local branch flow | Two LAN clients can complete registration → vitals → consultation while WAN is disconnected |
+| C3: Remote sync | Duplicate, delayed and reordered events are safe; outage/restart/reconnect reconciles; errors are visible |
+| C4: Clinic + POS | Prescription reaches POS and confirmed sale outcome closes the correct visit once |
+| P1: POS-only separation | Clean POS installation completes sale, payment, receipt and return with no Clinic schema/service/configuration |
+
+Do not use visual similarity to the old screens as a gate. Preserve verified business behavior while designing a clearer interface.

@@ -1,0 +1,17 @@
+# clinicOS
+
+A new application platform for branch clinics and point-of-sale operations.
+
+## Product direction
+
+- Clinic and POS are complete products within one platform.
+- Install profiles: Clinic, POS, or Clinic + POS.
+- POS must complete ordinary sales without Clinic.
+- Branches work on a local server during internet outages and synchronize with a remote server when connected.
+- Clinic is the first implementation milestone.
+
+See [the build start](docs/BUILD_START.md) for boundaries, the first Clinic workflow and acceptance gates.
+
+## Current state
+
+This repository contains the starting product contract. Implementation has not begun here. The existing Clinic and Billing applications, along with their as-is maps, remain in the separate Atlantic workspace and serve as behavioral references.
