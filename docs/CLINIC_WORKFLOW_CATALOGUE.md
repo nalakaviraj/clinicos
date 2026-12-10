@@ -78,4 +78,35 @@ These are **target rules to implement**, not statements about current code:
 - Confirm when a free consultation, prescription-only visit, skipped Doctor visit and abandoned POS queue should close.
 - Confirm which clinical documents, attachments and appointments must synchronize in the first release.
 
-Milestone C1 is **in progress**. The next pass should inspect rendered forms and APIs with sample data, add exact field limits and transitions, and obtain staff approval of the proposed rules.
+Milestone C1 is **in progress**. The form-versus-server review below is a source audit. Submit sample data through the running forms and actions, then obtain staff approval of the proposed rules before closing C1.
+
+## Form-versus-server audit (10 December 2026)
+
+This pass compared rendered input declarations with their server actions. HTML constraints help staff enter data but are not a substitute for server validation.
+
+| Screen / field | Form behavior | Server behavior | New-system test or decision |
+| --- | --- | --- | --- |
+| Registration name, phone, address | First/last name, phone and address are required. Phone has a 10-character pattern. | Server requires all four values; phone accepts normalized punctuation/spaces before checking `0[1-9]` plus eight digits. | Submit through the UI and directly to the action; decide whether normalized phone variants should be accepted by both. |
+| Registration ID and DOB | ID type select required; ID number optional; DOB required in UI for senior ID. | ID format depends on type; NIC derives DOB; other DOB is validated if supplied. | Check missing ID, NIC mismatch, senior age boundary, duplicate ID and generated placeholder. |
+| Clinic patient / doctor | Doctor select appears and is required when “Clinic patient” is checked. | Server requires doctor in that case and verifies active user with consultation permission. | Test disabled doctor and a forged doctor ID. |
+| Reception date | Optional date shown outside beta; UI max is today. | Server rejects invalid or future date using Colombo calendar day. | Test month boundary and past date; confirm backdating policy with operations. |
+| Vitals core measurements | Seven inputs use `required`; no explicit clinical min/max values found in the reviewed input block. | Server converts to numbers and rejects missing/zero; no physiological range checks found in this action. | Define acceptable ranges and how to record exceptional values; test negative/implausible values. |
+| Vitals optional values | Respiratory rate and blood sugar optional. | Numeric conversion uses `Number(...) || null`; malformed/zero values become null. | Define allowed range and whether zero should be rejected explicitly. |
+| Consultation assessment | Diagnosis and plan are visible but not HTML-required in reviewed form block. | Action reads them as optional strings. | Clinical staff must decide minimum documentation for a completed consultation. |
+| Prescription items | UI supplies structured item data. | Parser truncates text lengths; invalid/nonpositive quantity and duration become null; unresolvable medicine IDs are filtered out; frequency is required for retained items. | Reject or visibly report dropped/altered items instead of silently changing an intended prescription. |
+| Custom dressing price | Price entered with prescription service item. | Server requires positive value up to Rs.1,000,000 with at most two decimal places; only one custom dressing line. | Test zero, excessive price, three decimals and duplicate dressing. |
+| Follow-up date | Optional date input; current form suggests a date for new consultation. | Action constructs `new Date(followUpAt)` without a dedicated date validation in the reviewed block. | Specify valid-date and past/future policy, then test direct submission. |
+
+### State-transition checks found
+
+| Action | Allowed source state in current code | Target question |
+| --- | --- | --- |
+| New visit check-in | Blocks only `WAITING_VITALS` and `WAITING_DOCTOR` visits in the same branch; legacy `WAITING_BILLING`/`WAITING_PHARMACY` visits are completed automatically. | Should `IN_VITALS`, `IN_CONSULTATION`, `AWAITING_POS` and other active states also block a second check-in? |
+| Save new Vitals | `WAITING_VITALS` or `WAITING_DOCTOR`. | Preserve late Vitals entry only if clinically approved. |
+| Edit Vitals | `WAITING_VITALS`, `WAITING_DOCTOR`, or `COMPLETED`. | Require an audited correction for a completed visit? |
+| Skip Vitals | `WAITING_VITALS`, `IN_VITALS`, or `WAITING_DOCTOR`; already waiting Doctor returns existing token. | Decide whether a reason is required. |
+| Create consultation | `WAITING_DOCTOR`. | Define doctor start/in-progress state if needed. |
+| Edit consultation | `WAITING_DOCTOR`, `WAITING_BILLING`, or `WAITING_PHARMACY`. | Replace with a controlled correction process after POS handoff. |
+| Finish consultation | Currently changes to `COMPLETED` immediately. | For billable visits, move to `AWAITING_POS` and wait for confirmed sale. |
+
+**Evidence:** `apps/web/src/components/ReceptionRegistrationForm.tsx` (~417–675), `src/lib/phone.ts`, `src/lib/prescription.ts`, `src/lib/treatmentOptions.ts`, and the Reception/Vitals/Consultations page actions and forms cited above. These findings are code observations, not approved clinicOS policy.
