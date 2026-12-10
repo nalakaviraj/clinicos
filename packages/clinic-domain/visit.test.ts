@@ -11,6 +11,7 @@ import {
 const initial: Visit = {
   id: "visit-1",
   branchId: "branch-1",
+  patientId: "patient-1",
   status: "WAITING_VITALS",
   posSaleId: null,
   completedAt: null,

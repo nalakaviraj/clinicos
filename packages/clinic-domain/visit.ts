@@ -7,6 +7,7 @@ export type VisitStatus =
 export type Visit = Readonly<{
   id: string;
   branchId: string;
+  patientId: string;
   status: VisitStatus;
   posSaleId: string | null;
   completedAt: string | null;
