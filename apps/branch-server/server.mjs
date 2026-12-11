@@ -19,8 +19,9 @@ const sessionHours = 8;
 const loginAttempts = new Map();
 let medicineSyncRunning = false;
 let remoteSyncRunning = false;
+const branchWebOrigins = new Set(String(process.env.CLINICOS_BRANCH_WEB_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean));
 app.register(cors, {
-  origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)),
+  origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) || branchWebOrigins.has(origin)),
 });
 
 function publicUser(row) {

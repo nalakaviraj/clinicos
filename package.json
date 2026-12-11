@@ -10,6 +10,7 @@
   },
   "scripts": {
     "dev": "npm run dev --workspace branch-web",
+    "dev:lan": "npm run dev --workspace branch-web -- --host 0.0.0.0",
     "remote:ui": "npm run dev --workspace remote-web",
     "remote:build": "npm run build --workspace remote-web",
     "branch:dev": "node apps/branch-server/server.mjs",

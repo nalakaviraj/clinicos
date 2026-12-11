@@ -12,7 +12,7 @@ type Patient = { id: string; name: string; mrn: string; phone: string; visit: st
 type AuthUser = { id: string; branchId: string; email: string; fullName: string; role: 'receptionist' | 'doctor' | 'admin' }
 type DoctorOption = { id: string; fullName: string }
 type View = 'Dashboard' | 'Active chart' | 'Patients' | 'Vitals' | 'Consultations' | 'Billing' | 'Reports' | 'Settings'
-const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? 'http://127.0.0.1:3001'
+const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? (window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : `${window.location.protocol}//${window.location.hostname}:3001`)
 const nav: { group: string; items: View[] }[] = [
   { group: 'WORKSPACE', items: ['Dashboard', 'Active chart'] },
   { group: 'CLINICAL', items: ['Patients', 'Vitals', 'Consultations'] },
