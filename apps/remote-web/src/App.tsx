@@ -6,7 +6,17 @@ type Visit = { branchId: string; visitId: string; chartNumber: string; visitDate
 type View = 'Overview' | 'Visits' | 'Patients'
 const apiDefault = import.meta.env.VITE_REMOTE_API_URL ?? 'http://127.0.0.1:3002'
 const statusLabel: Record<string, string> = { WAITING_VITALS: 'Waiting for vitals', WAITING_DOCTOR: 'Waiting for doctor', AWAITING_POS: 'Awaiting POS', COMPLETED: 'Completed', CANCELLED: 'Cancelled' }
+function today() { const parts = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()); const values = Object.fromEntries(parts.map(part => [part.type, part.value])); return `${values.year}-${values.month}-${values.day}` }
+function monthStart() { return `${today().slice(0, 7)}-01` }
 function time(value: string | null) { return value ? new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value)) : 'No sync received' }
+function freshness(value: string | null, active: boolean) {
+  if (!active) return { label: 'Inactive', tone: 'bad' }
+  if (!value) return { label: 'Never synced', tone: 'bad' }
+  const minutes = Math.max(0, (Date.now() - new Date(value).getTime()) / 60000)
+  if (minutes <= 5) return { label: 'Current', tone: 'good' }
+  if (minutes <= 60) return { label: 'Delayed', tone: 'warning' }
+  return { label: 'Stale', tone: 'bad' }
+}
 function App() {
   const [apiUrl, setApiUrl] = useState(apiDefault)
   const [token, setToken] = useState('')
@@ -18,6 +28,8 @@ function App() {
   const [branchId, setBranchId] = useState('')
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('')
+  const [fromDate, setFromDate] = useState(monthStart)
+  const [toDate, setToDate] = useState(today)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selectedVisit, setSelectedVisit] = useState<Visit | null>(null)
@@ -28,24 +40,31 @@ function App() {
     if (!token) return
     setLoading(true); setError('')
     try {
-      const response = await fetch(`${api}/api/remote/overview`, { headers })
+      const overviewParams = new URLSearchParams()
+      if (fromDate) overviewParams.set('fromDate', fromDate)
+      if (toDate) overviewParams.set('toDate', toDate)
+      const response = await fetch(`${api}/api/remote/overview?${overviewParams}`, { headers })
       if (!response.ok) throw new Error(response.status === 401 ? 'Remote admin token was rejected.' : 'Could not load remote branch data.')
       const rows: Branch[] = await response.json()
       setBranches(rows)
-      const params = new URLSearchParams({ limit: '100' })
-      if (branchId) params.set('branchId', branchId)
-      if (query.trim()) params.set('q', query.trim())
+      const visitParams = new URLSearchParams({ limit: '100' })
+      const patientParams = new URLSearchParams({ limit: '100' })
+      if (branchId) { visitParams.set('branchId', branchId); patientParams.set('branchId', branchId) }
+      if (query.trim()) { visitParams.set('q', query.trim()); patientParams.set('q', query.trim()) }
+      if (fromDate) visitParams.set('fromDate', fromDate)
+      if (toDate) visitParams.set('toDate', toDate)
+      if (status) visitParams.set('status', status)
       const [visitRows, patientRows] = await Promise.all([
-        fetch(`${api}/api/remote/visits?${new URLSearchParams({ ...Object.fromEntries(params), ...(status ? { status } : {}) })}`, { headers }),
-        fetch(`${api}/api/remote/patients?${params}`, { headers }),
+        fetch(`${api}/api/remote/visits?${visitParams}`, { headers }),
+        fetch(`${api}/api/remote/patients?${patientParams}`, { headers }),
       ])
       if (!visitRows.ok || !patientRows.ok) throw new Error('Could not load remote patient and visit records.')
       setVisits(await visitRows.json()); setPatients(await patientRows.json())
     } catch (err) { setError(err instanceof Error ? err.message : 'Remote server is unavailable.') }
     finally { setLoading(false) }
-  }, [api, branchId, headers, query, status, token])
+  }, [api, branchId, fromDate, headers, query, status, toDate, token])
 
-  useEffect(() => { if (token) void load() }, [token, load])
+  useEffect(() => { if (token) void load() }, [token])
   function connect(event: React.FormEvent) { event.preventDefault(); if (tokenInput.trim().length < 32) { setError('Enter the remote admin token (at least 32 characters).'); return } setError(''); setToken(tokenInput.trim()); setTokenInput('') }
   function disconnect() { setToken(''); setBranches([]); setVisits([]); setPatients([]); setView('Overview') }
   const totals = branches.reduce((sum, branch) => ({ branches: sum.branches + 1, patients: sum.patients + branch.patientCount, visits: sum.visits + branch.visitCount, active: sum.active + branch.activeVisitCount, pos: sum.pos + branch.awaitingPosCount }), { branches: 0, patients: 0, visits: 0, active: 0, pos: 0 })
@@ -57,8 +76,8 @@ function App() {
     <aside className="sidebar"><div className="brand"><div className="brand-mark">C</div><div><strong>clinic<span>OS</span></strong><small>NETWORK CONSOLE</small></div></div><div className="network-state"><i /> Remote server connected</div><nav>{(['Overview', 'Visits', 'Patients'] as View[]).map((item, index) => <button key={item} className={`nav-item ${view === item ? 'active' : ''}`} onClick={() => setView(item)}><span>{['◫', '▤', '♙'][index]}</span>{item}{item === 'Visits' && <em>{totals.active}</em>}</button>)}</nav><div className="side-foot"><div className="side-lock">⌑ <span>Read-only oversight</span></div><button onClick={disconnect}>Disconnect server <span>↗</span></button></div></aside>
     <main className="main"><header className="topbar"><div><span className="eyebrow">NETWORK OPERATIONS</span><h1>{view === 'Overview' ? 'Branch overview' : view === 'Visits' ? 'Clinic visits' : 'Patient directory'}</h1></div><div className="top-actions"><span className="last-sync">Updated {time(branches.map(x => x.lastReceivedAt).filter(Boolean).sort().at(-1) ?? null)}</span><button className="button light" onClick={() => void load()} disabled={loading}>{loading ? 'Refreshing…' : '↻ Refresh'}</button></div></header>
       {error && <div className="error-banner">{error} <button onClick={() => void load()}>Retry</button></div>}
-      <section className="filter-row"><label>Branch<select value={branchId} onChange={event => setBranchId(event.target.value)}><option value="">All branches</option>{branches.map(branch => <option key={branch.branchId} value={branch.branchId}>{branch.branchName}</option>)}</select></label><label className="search-field"><span>⌕</span><input value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void load() }} placeholder="Search patient, MRN, chart or phone" /></label>{view === 'Visits' && <label>Status<select value={status} onChange={event => setStatus(event.target.value)}><option value="">All visit statuses</option>{Object.entries(statusLabel).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>}<button className="button primary apply" onClick={() => void load()}>Apply filters</button></section>
-      {view === 'Overview' && <><section className="metric-grid"><Metric label="Connected branches" value={totals.branches} detail="Enrolled locations" icon="⌂" tone="teal"/><Metric label="Patients synced" value={totals.patients.toLocaleString()} detail="Across selected locations" icon="♙" tone="blue"/><Metric label="Visits on record" value={totals.visits.toLocaleString()} detail={`${totals.active} currently active`} icon="▤" tone="violet"/><Metric label="Awaiting POS" value={totals.pos} detail="Consultation billing handoff" icon="↗" tone="amber"/></section><section className="panel"><div className="panel-head"><div><h2>Branch health</h2><p>Connection status and current clinical workload</p></div><span className="count-pill">{branches.length} locations</span></div><div className="table-wrap"><table><thead><tr><th>BRANCH</th><th>SYNC STATUS</th><th>LAST RECEIVED</th><th>PATIENTS</th><th>ACTIVE VISITS</th><th>AWAITING POS</th></tr></thead><tbody>{branches.map(branch => <tr key={branch.branchId}><td><strong className="branch-name"><i className={branch.active ? 'online-dot' : 'offline-dot'} />{branch.branchName}</strong><small className="muted id">{branch.branchId}</small></td><td><span className={`status-chip ${branch.active ? 'good' : 'bad'}`}>{branch.active ? 'Enrolled' : 'Inactive'}</span></td><td>{time(branch.lastReceivedAt)}</td><td>{branch.patientCount}</td><td><strong>{branch.activeVisitCount}</strong><small className="muted"> of {branch.visitCount} total</small></td><td><span className="amber-text">{branch.awaitingPosCount}</span></td></tr>)}{!branches.length && <Empty colSpan={6} loading={loading} />}</tbody></table></div></section><section className="panel latest-panel"><div className="panel-head"><div><h2>Latest visits</h2><p>Recent patient activity received from branches</p></div><button className="text-button" onClick={() => setView('Visits')}>View visits →</button></div><VisitTable visits={visits.slice(0, 5)} loading={loading} onSelect={setSelectedVisit} branchName={branchName}/></section></>}
+      <section className="filter-row"><label>Branch<select value={branchId} onChange={event => setBranchId(event.target.value)}><option value="">All branches</option>{branches.map(branch => <option key={branch.branchId} value={branch.branchId}>{branch.branchName}</option>)}</select></label>{view !== 'Patients' && <><label>From<input type="date" value={fromDate} max={toDate || undefined} onChange={event => setFromDate(event.target.value)} /></label><label>To<input type="date" value={toDate} min={fromDate || undefined} onChange={event => setToDate(event.target.value)} /></label></>}<label className="search-field"><span>⌕</span><input value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void load() }} placeholder="Search patient, MRN, chart or phone" /></label>{view === 'Visits' && <label>Status<select value={status} onChange={event => setStatus(event.target.value)}><option value="">All visit statuses</option>{Object.entries(statusLabel).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></label>}<button className="button primary apply" onClick={() => void load()}>Apply filters</button></section>
+      {view === 'Overview' && <><section className="metric-grid"><Metric label="Connected branches" value={totals.branches} detail="Enrolled locations" icon="⌂" tone="teal"/><Metric label="Patients synced" value={totals.patients.toLocaleString()} detail="Across selected locations" icon="♙" tone="blue"/><Metric label="Visits in period" value={totals.visits.toLocaleString()} detail={`${totals.active} active · ${fromDate || 'Any date'} to ${toDate || 'Any date'}`} icon="▤" tone="violet"/><Metric label="Awaiting POS" value={totals.pos} detail="Consultation billing handoff" icon="↗" tone="amber"/></section><section className="panel"><div className="panel-head"><div><h2>Branch health</h2><p>Sync freshness and clinical workload for the selected period</p></div><span className="count-pill">{branches.length} locations</span></div><div className="table-wrap"><table><thead><tr><th>BRANCH</th><th>SYNC HEALTH</th><th>LAST RECEIVED</th><th>PATIENTS</th><th>ACTIVE VISITS</th><th>AWAITING POS</th></tr></thead><tbody>{branches.map(branch => { const sync = freshness(branch.lastReceivedAt, branch.active); return <tr key={branch.branchId}><td><strong className="branch-name"><i className={sync.tone === 'good' ? 'online-dot' : 'offline-dot'} />{branch.branchName}</strong><small className="muted id">{branch.branchId}</small></td><td><span className={`status-chip ${sync.tone}`}>{sync.label}</span></td><td>{time(branch.lastReceivedAt)}</td><td>{branch.patientCount}</td><td><strong>{branch.activeVisitCount}</strong><small className="muted"> in period · {branch.visitCount} visits</small></td><td><span className="amber-text">{branch.awaitingPosCount}</span></td></tr>})}{!branches.length && <Empty colSpan={6} loading={loading} />}</tbody></table></div></section><section className="panel latest-panel"><div className="panel-head"><div><h2>Visits in selected period</h2><p>Recent patient activity received from branches</p></div><button className="text-button" onClick={() => setView('Visits')}>View visits →</button></div><VisitTable visits={visits.slice(0, 5)} loading={loading} onSelect={setSelectedVisit} branchName={branchName}/></section></>}
       {view === 'Visits' && <section className="panel"><div className="panel-head"><div><h2>Visits across branches</h2><p>Patient journey, clinical date and current handoff status</p></div><span className="count-pill">{visits.length} records</span></div><VisitTable visits={visits} loading={loading} onSelect={setSelectedVisit} branchName={branchName}/></section>}
       {view === 'Patients' && <section className="panel"><div className="panel-head"><div><h2>Patient directory</h2><p>Branch-scoped profiles synced to the remote server</p></div><span className="count-pill">{patients.length} records</span></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>MRN</th><th>BRANCH</th><th>PHONE</th><th>ASSIGNED DOCTOR</th><th>LAST UPDATED</th></tr></thead><tbody>{patients.map(patient => <tr key={`${patient.branchId}-${patient.patientId}`}><td><strong>{patient.firstName} {patient.lastName}</strong></td><td><span className="code-pill">{patient.mrn}</span></td><td>{branchName(patient.branchId)}</td><td>{patient.phone}</td><td>{patient.assignedDoctor}</td><td>{time(patient.updatedAt)}</td></tr>)}{!patients.length && <Empty colSpan={6} loading={loading}/>}</tbody></table></div></section>}
       <footer className="footnote"><span>ClinicOS remote oversight</span><span>Synced clinical data is a read-only copy. Branch servers remain authoritative.</span></footer>

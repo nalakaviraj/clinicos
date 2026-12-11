@@ -26,9 +26,9 @@ The event envelope contains `eventId`, `branchId`, `aggregateType`, `aggregateId
 Remote admin APIs:
 
 - `GET /api/remote/branches`: enrolled branches and last received time/count.
-- `GET /api/remote/overview`: per-branch patient and visit totals, active visits, and visits awaiting POS.
+- `GET /api/remote/overview?fromDate={date}&toDate={date}`: per-branch patient totals and date-filtered visit totals, active visits, and visits awaiting POS. Dates use `YYYY-MM-DD`; either endpoint can be omitted.
 - `GET /api/remote/patients?branchId={uuid}&q={text}&limit=100`: searchable, branch-scoped patient profiles. Omit branchId to search across branches.
-- `GET /api/remote/visits?branchId={uuid}&status={status}&q={text}&limit=100`: searchable visits with patient identity, vitals, and consultation data. Omit branchId to search across branches.
+- `GET /api/remote/visits?branchId={uuid}&status={status}&fromDate={date}&toDate={date}&q={text}&limit=100`: searchable and date-filtered visits with patient identity, vitals, and consultation data. Omit branchId to search across branches.
 - `GET /api/remote/events?branchId={uuid}&limit=50`: recent raw events, limited to 200 per request.
 
-All remote admin APIs require the remote admin bearer token. Each raw event reports `projectionStatus` and `projectionError`; events without a supported read model are still durably accepted so one unsupported event does not block later branch sync. Dashboard date/location filters, a graphical remote console, and operator controls remain future work.
+All remote admin APIs require the remote admin bearer token. Each raw event reports `projectionStatus` and `projectionError`; events without a supported read model are still durably accepted so one unsupported event does not block later branch sync. The graphical console filters by branch and clinical date. It labels sync as current (last event within 5 minutes), delayed (5–60 minutes), stale (over 60 minutes), never synced, or inactive. These freshness labels are operator cues, not an alerting service.

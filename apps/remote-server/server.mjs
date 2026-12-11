@@ -27,6 +27,12 @@ function bearer(request) {
 function text(value, maxLength = 500) {
   return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
 }
+function validDateFilter(value) {
+  if (!value) return true;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
 function projectionError(message) {
   return { status: "UNSUPPORTED", error: message.slice(0, 500) };
 }
@@ -153,7 +159,12 @@ app.get("/api/remote/branches", { preHandler: [requireRemoteAdmin] }, async () =
   return rows.map((row) => ({ ...row, active: Boolean(row.active), receivedEventCount: Number(row.receivedEventCount) }));
 });
 
-app.get("/api/remote/overview", { preHandler: [requireRemoteAdmin] }, async () => {
+app.get("/api/remote/overview", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const fromDate = text(String(request.query?.fromDate ?? ""), 10);
+  const toDate = text(String(request.query?.toDate ?? ""), 10);
+  if (!validDateFilter(fromDate) || !validDateFilter(toDate) || (fromDate && toDate && fromDate > toDate)) {
+    return reply.code(400).send({ error: "Date range is invalid. Use YYYY-MM-DD and ensure the start is on or before the end." });
+  }
   const [rows] = await pool.execute(
     `SELECT b.branch_id AS branchId, b.branch_name AS branchName, b.active, b.last_received_at AS lastReceivedAt,
        COALESCE(p.patient_count, 0) AS patientCount, COALESCE(v.visit_count, 0) AS visitCount,
@@ -163,8 +174,11 @@ app.get("/api/remote/overview", { preHandler: [requireRemoteAdmin] }, async () =
      LEFT JOIN (SELECT branch_id, COUNT(*) AS visit_count,
        SUM(status NOT IN ('COMPLETED', 'CANCELLED')) AS active_visit_count,
        SUM(status = 'AWAITING_POS') AS awaiting_pos_count
-       FROM remote_clinic_visits GROUP BY branch_id) v ON v.branch_id = b.branch_id
+       FROM remote_clinic_visits
+       WHERE (? = '' OR visit_date >= ?) AND (? = '' OR visit_date <= ?)
+       GROUP BY branch_id) v ON v.branch_id = b.branch_id
      ORDER BY b.branch_name`,
+    [fromDate, fromDate, toDate, toDate],
   );
   return rows.map((row) => ({ ...row, active: Boolean(row.active), patientCount: Number(row.patientCount), visitCount: Number(row.visitCount), activeVisitCount: Number(row.activeVisitCount), awaitingPosCount: Number(row.awaitingPosCount) }));
 });
@@ -191,8 +205,11 @@ app.get("/api/remote/visits", { preHandler: [requireRemoteAdmin] }, async (reque
   const branchId = String(request.query?.branchId ?? "").trim();
   const status = text(String(request.query?.status ?? ""), 40);
   const q = text(String(request.query?.q ?? ""), 100);
+  const fromDate = text(String(request.query?.fromDate ?? ""), 10);
+  const toDate = text(String(request.query?.toDate ?? ""), 10);
   const limit = Number(request.query?.limit ?? 100);
   if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (!validDateFilter(fromDate) || !validDateFilter(toDate) || (fromDate && toDate && fromDate > toDate)) return reply.code(400).send({ error: "Date range is invalid. Use YYYY-MM-DD and ensure the start is on or before the end." });
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
   const term = `%${q}%`;
   const [rows] = await pool.execute(
@@ -204,9 +221,10 @@ app.get("/api/remote/visits", { preHandler: [requireRemoteAdmin] }, async (reque
      JOIN remote_clinic_patients p ON p.branch_id = v.branch_id AND p.patient_id = v.patient_id
      JOIN remote_clinic_branches b ON b.branch_id = v.branch_id
      WHERE (? = '' OR v.branch_id = ?) AND (? = '' OR v.status = ?)
+       AND (? = '' OR v.visit_date >= ?) AND (? = '' OR v.visit_date <= ?)
        AND (? = '' OR v.chart_number LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ? OR p.phone LIKE ?)
      ORDER BY v.visit_date DESC, v.created_at DESC LIMIT ?`,
-    [branchId, branchId, status, status, q, term, term, term, term, term, limit],
+    [branchId, branchId, status, status, fromDate, fromDate, toDate, toDate, q, term, term, term, term, term, limit],
   );
   return rows;
 });
