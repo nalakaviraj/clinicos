@@ -62,6 +62,63 @@ function isCalendarDate(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
 }
 
+function parseSriLankanNic(value) {
+  const normalized = value.trim().toUpperCase().replace(/[\s-]/g, "");
+  const oldMatch = /^(\d{9})([VX])$/.exec(normalized);
+  const newMatch = /^(\d{12})$/.exec(normalized);
+  if (!oldMatch && !newMatch) return null;
+  const digits = oldMatch?.[1] ?? newMatch?.[1];
+  const year = oldMatch ? 1900 + Number(digits.slice(0, 2)) : Number(digits.slice(0, 4));
+  const rawDay = oldMatch ? Number(digits.slice(2, 5)) : Number(digits.slice(4, 7));
+  const female = rawDay > 500;
+  const dayOfYear = female ? rawDay - 500 : rawDay;
+  if (year < 1900 || year > new Date().getFullYear() || dayOfYear < 1 || dayOfYear > 366) return null;
+  const leapReference = new Date(Date.UTC(2000, 0, dayOfYear));
+  if (leapReference.getUTCFullYear() !== 2000) return null;
+  const month = leapReference.getUTCMonth();
+  const day = leapReference.getUTCDate();
+  const birthDate = new Date(Date.UTC(year, month, day));
+  if (month === 1 && day === 29 && new Date(Date.UTC(year, 1, 29)).getUTCMonth() !== 1) return null;
+  if (birthDate.getUTCFullYear() !== year || birthDate > new Date()) return null;
+  return { normalized, dateOfBirth: birthDate.toISOString().slice(0, 10), gender: female ? "FEMALE" : "MALE" };
+}
+
+function ageOnDate(dateOfBirth, today) {
+  const [year, month, day] = dateOfBirth.split("-").map(Number);
+  const [todayYear, todayMonth, todayDay] = today.split("-").map(Number);
+  return todayYear - year - (todayMonth < month || (todayMonth === month && todayDay < day) ? 1 : 0);
+}
+
+function validatePatientIdentity(body, today) {
+  let identityType = String(body.identityType ?? "NOID").trim().toUpperCase();
+  let identityNumber = String(body.identityNumber ?? "").trim();
+  let dateOfBirth = String(body.dateOfBirth ?? "").trim() || null;
+  let gender = String(body.gender ?? "").trim().toUpperCase() || null;
+  if (!identityNumber) {
+    if (identityType !== "NOID") return { error: "Enter an ID number or choose No ID." };
+    identityNumber = `NOID-${randomUUID().split("-")[0].toUpperCase()}`;
+  } else if (identityType === "NOID") {
+    if (!/^NOID-[A-F0-9]{8}$/.test(identityNumber.toUpperCase())) return { error: "Choose an ID type for the number provided." };
+    identityNumber = identityNumber.toUpperCase();
+  }
+  if (!["NOID", "NIC", "CLERGY", "SENIOR", "OTHER"].includes(identityType)) return { error: "Choose a valid ID type." };
+  if (identityType === "NIC") {
+    const nic = parseSriLankanNic(identityNumber);
+    if (!nic) return { error: "Enter a valid Sri Lankan National ID." };
+    identityNumber = nic.normalized;
+    dateOfBirth = nic.dateOfBirth;
+    gender = nic.gender;
+  } else if (identityType !== "NOID") {
+    identityNumber = identityNumber.toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9/-]{3,31}$/.test(identityNumber)) return { error: "Use 4–32 characters: letters, numbers, slash, or hyphen." };
+  }
+  if (dateOfBirth && (!isCalendarDate(dateOfBirth) || dateOfBirth > today)) return { error: "Enter a valid date of birth that is not in the future." };
+  if (identityType === "SENIOR" && !dateOfBirth) return { error: "Date of birth is required for Senior ID." };
+  if (identityType === "SENIOR" && ageOnDate(dateOfBirth, today) < 60) return { error: "Senior ID patients must be at least 60 years old." };
+  if (gender && !["MALE", "FEMALE", "UNKNOWN"].includes(gender)) return { error: "Choose a valid gender." };
+  return { identityType, identityNumber, dateOfBirth, gender };
+}
+
 function remoteSyncConfig() {
   const baseUrl = String(process.env.CLINICOS_REMOTE_SYNC_URL ?? "").trim().replace(/\/+$/, "");
   const token = String(process.env.CLINICOS_REMOTE_SYNC_TOKEN ?? "").trim();
@@ -858,11 +915,12 @@ app.get("/api/patients", async (request) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const [rows] = await pool.execute(
     `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
-      p.assigned_doctor AS doctor, p.version, p.created_at AS createdAt,
+      p.assigned_doctor AS doctor, p.identity_type AS identityType, p.identity_number AS identityNumber,
+      p.date_of_birth AS dateOfBirth, p.gender, p.version, p.created_at AS createdAt,
       (SELECT COUNT(*) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS visitCount,
       (SELECT MAX(v.visit_date) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS lastVisitAt
      FROM clinic_patients p
-     WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone))) > 0)
+     WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, p.identity_number))) > 0)
      ORDER BY p.updated_at DESC LIMIT 200`,
     [branchId, query, query],
   );
@@ -872,7 +930,8 @@ app.get("/api/patients", async (request) => {
 app.get("/api/patients/:patientId/chart", async (request, reply) => {
   const [patients] = await pool.execute(
     `SELECT id, branch_id AS branchId, mrn, first_name AS firstName, last_name AS lastName,
-      phone, address, assigned_doctor AS doctor, version, created_at AS createdAt
+      phone, address, assigned_doctor AS doctor, identity_type AS identityType, identity_number AS identityNumber,
+      date_of_birth AS dateOfBirth, gender, version, created_at AS createdAt
      FROM clinic_patients WHERE id = ? AND branch_id = ? LIMIT 1`,
     [request.params.patientId, branchId],
   );
@@ -921,15 +980,17 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
   const phone = String(body.phone ?? "").replace(/[\s()-]/g, "");
   const address = String(body.address ?? "").trim();
   const doctor = String(body.doctor ?? "").trim();
+  const identity = validatePatientIdentity(body, todayInTimezone(await getBranchTimezone()));
   const expectedVersion = Number(body.expectedVersion);
-  if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !doctor || doctor.length > 160 || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(expectedVersion) || expectedVersion < 1) {
+  if (!identity.error && (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !doctor || doctor.length > 160 || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(expectedVersion) || expectedVersion < 1)) {
     return reply.code(400).send({ error: "Enter valid patient details and the current record version." });
   }
+  if (identity.error) return reply.code(400).send({ error: identity.error });
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
     const [rows] = await connection.execute(
-      "SELECT id, branch_id, mrn, first_name AS firstName, last_name AS lastName, phone, address, assigned_doctor AS doctor, version FROM clinic_patients WHERE id = ? AND branch_id = ? FOR UPDATE",
+      "SELECT id, branch_id, mrn, first_name AS firstName, last_name AS lastName, phone, address, assigned_doctor AS doctor, identity_type AS identityType, identity_number AS identityNumber, date_of_birth AS dateOfBirth, gender, version FROM clinic_patients WHERE id = ? AND branch_id = ? FOR UPDATE",
       [request.params.patientId, branchId],
     );
     const patient = rows[0];
@@ -939,15 +1000,15 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
       return reply.code(409).send({ error: "This patient record changed. Reload it before saving your update." });
     }
     const [duplicates] = await connection.execute(
-      "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND id <> ? AND first_name = ? AND last_name = ? AND phone = ? LIMIT 1",
-      [branchId, patient.id, firstName, lastName, phone],
+      "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND id <> ? AND ((first_name = ? AND last_name = ? AND phone = ?) OR (identity_type = ? AND identity_number = ?)) LIMIT 1",
+      [branchId, patient.id, firstName, lastName, phone, identity.identityType, identity.identityNumber],
     );
     if (duplicates[0]) { await connection.rollback(); return reply.code(409).send({ error: `These details match another patient (${duplicates[0].mrn}). Review the patient list before saving.` }); }
     const nextVersion = Number(patient.version) + 1;
-    const after = { ...patient, firstName, lastName, phone, address, doctor, version: nextVersion };
+    const after = { ...patient, firstName, lastName, phone, address, doctor, ...identity, version: nextVersion };
     await connection.execute(
-      "UPDATE clinic_patients SET first_name = ?, last_name = ?, phone = ?, address = ?, assigned_doctor = ?, version = ? WHERE id = ? AND branch_id = ?",
-      [firstName, lastName, phone, address, doctor, nextVersion, patient.id, branchId],
+      "UPDATE clinic_patients SET first_name = ?, last_name = ?, phone = ?, address = ?, assigned_doctor = ?, identity_type = ?, identity_number = ?, date_of_birth = ?, gender = ?, version = ? WHERE id = ? AND branch_id = ?",
+      [firstName, lastName, phone, address, doctor, identity.identityType, identity.identityNumber, identity.dateOfBirth, identity.gender, nextVersion, patient.id, branchId],
     );
     await connection.execute(
       "INSERT INTO clinic_patient_changes (id, patient_id, branch_id, actor_id, action, before_record, after_record) VALUES (?, ?, ?, ?, 'UPDATED', ?, ?)",
@@ -955,7 +1016,7 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
     );
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, ?, 'clinic.patient-updated', ?)",
-      [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: after })],
+      [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: { id: after.id, branchId, mrn: after.mrn, firstName, lastName, phone, address, doctor } })],
     );
     await connection.commit();
     return { patient: after };
@@ -980,6 +1041,8 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
   if (!/^0[1-9]\d{8}$/.test(phone)) return reply.code(400).send({ error: "Enter a valid Sri Lankan phone number in 0XXXXXXXXX format." });
   const timezone = await getBranchTimezone();
   const today = todayInTimezone(timezone);
+  const identity = validatePatientIdentity(body, today);
+  if (identity.error) return reply.code(400).send({ error: identity.error });
   const visitDate = String(body.visitDate ?? today).trim();
   if (!isCalendarDate(visitDate) || visitDate > today) {
     return reply.code(400).send({ error: "Visit date must be today or an earlier calendar date in this branch time zone." });
@@ -993,11 +1056,19 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
   const mrn = `MRN-${suffix}`;
   const chartNumber = `CH-${suffix}`;
   const queueToken = `V-${suffix.slice(0, 6)}`;
-  const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor };
+  const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor, ...identity };
   const visit = { id: visitId, patientId, branchId, chartNumber, queueToken, visitDate, status: "WAITING_VITALS" };
 
   try {
     await connection.beginTransaction();
+    const [identityMatches] = await connection.execute(
+      "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND identity_type = ? AND identity_number = ? LIMIT 1 FOR UPDATE",
+      [branchId, identity.identityType, identity.identityNumber],
+    );
+    if (identityMatches[0]) {
+      await connection.rollback();
+      return reply.code(409).send({ error: `This ID matches an existing patient (${identityMatches[0].mrn}). Search the patient list before registering.` });
+    }
     const [duplicates] = await connection.execute(
       "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND first_name = ? AND last_name = ? AND phone = ? LIMIT 1 FOR UPDATE",
       [branchId, firstName, lastName, phone],
@@ -1007,19 +1078,20 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
       return reply.code(409).send({ error: `Possible duplicate patient found (${duplicates[0].mrn}). Search the patient list before registering.` });
     }
     await connection.execute(
-      "INSERT INTO clinic_patients (id, branch_id, mrn, first_name, last_name, phone, address, assigned_doctor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-      [patientId, branchId, mrn, firstName, lastName, phone, address, doctor],
+      "INSERT INTO clinic_patients (id, branch_id, mrn, first_name, last_name, phone, address, assigned_doctor, identity_type, identity_number, date_of_birth, gender) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      [patientId, branchId, mrn, firstName, lastName, phone, address, doctor, identity.identityType, identity.identityNumber, identity.dateOfBirth, identity.gender],
     );
     await connection.execute(
       "INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, visit_date, version) VALUES (?, ?, ?, 'WAITING_VITALS', ?, ?, ?, 1)",
       [visitId, branchId, patientId, chartNumber, queueToken, visitDate],
     );
-    const payload = { type: "clinic.patient-registered", branchId, patient, visit };
+    const syncedPatient = { id: patient.id, branchId, mrn, firstName, lastName, phone, address, doctor };
+    const payload = { type: "clinic.patient-registered", branchId, patient: syncedPatient, visit };
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, 1, 'clinic.patient-registered', ?)",
       [eventId, branchId, visitId, JSON.stringify(payload)],
     );
-    const patientEvent = { type: "clinic.patient-registered", branchId, patient: { ...patient, version: 1 } };
+    const patientEvent = { type: "clinic.patient-registered", branchId, patient: { ...syncedPatient, version: 1 } };
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, 1, 'clinic.patient-registered', ?)",
       [randomUUID(), branchId, patientId, JSON.stringify(patientEvent)],

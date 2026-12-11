@@ -14,6 +14,17 @@
 | Save consultation | Doctor; `CONSULTATIONS_VIEW`; acting location | Visit must be in branch and `WAITING_DOCTOR` for create. Optional history/exam/diagnosis/plan, vital update, prescription, follow-up and documents. Each structured prescription item needs frequency; medicine ID must resolve to active medicine; at most one custom dressing charge. | Patient history, Vital if supplied, Consultation, Prescription/items and documents; local Billing handoff event and clinical outbox capture. | Current code also marks visit `COMPLETED` immediately, before POS confirms. This is a defect against target workflow. |
 | Complete financial handoff | POS cashier and Clinic callback | Handoff has visit/patient/branch identity plus item/charge data; POS final sale must be confirmed. | POS owns sale/payment/stock; Clinic records linked outcome and then closes billable visit. | Target rule; existing callback does not persist POS transaction ID and lacks a proven durable retry. |
 
+## ClinicOS implementation: patient identity
+
+| Action | Actor | Validation and saved fields | Remote handling |
+| --- | --- | --- | --- |
+| Register without an ID | Reception; receptionist/admin | Generate a branch-local `NOID-...` identity and retain the MRN. | Generated ID is not included in cloud sync. |
+| Register with NIC | Reception; receptionist/admin | Normalize spaces/hyphens and uppercase. Accept only source-validated old (`9 digits + V/X`) and new (12-digit) NIC formats with a real birth-day code; derive birth date and gender from the ID. | ID, birth date and gender stay on the branch. |
+| Register with Clergy, Senior or Other ID | Reception; receptionist/admin | Normalize uppercase; accept 4–32 characters matching letters, digits, slash or hyphen. Senior ID requires a valid DOB and age of at least 60. All DOBs must be real and not in the future. | ID and DOB stay on the branch. |
+| Prevent duplicate identity | Branch database | A unique branch/type/ID key is the final backstop. A matching ID returns the existing MRN and asks staff to find the patient instead of silently merging or creating another record. | Patient identity keys are not sent in event payloads. |
+
+Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_AND_INTEGRATION_MAP.md` and `apps/web/src/lib/patientId.ts`; see migration `db/014_clinic_patient_identity.sql`.
+
 ## ClinicOS implementation: medicine catalogue sync
 
 | Action | Actor / permission | Input and validation | Saved effect | Failure and offline behavior |
