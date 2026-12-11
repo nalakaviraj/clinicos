@@ -1,10 +1,10 @@
 # Remote Clinic event receiver
 
-The branch server owns clinical writes. It sends each committed outbox event to a separate remote server over HTTPS. The receiver stores events idempotently and exposes branch/event inventory for oversight. It does not apply incoming events to a clinical read model yet.
+The branch server owns clinical writes. It sends each committed outbox event to a separate remote server over HTTPS. The receiver stores events idempotently and updates branch-scoped patient and visit read models in the same transaction. Local branches remain the source of truth; remote data is an oversight copy.
 
 ## Start the remote receiver
 
-Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`. Set these server-side values and start `npm run remote:dev`:
+Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, then `db/013_remote_clinic_read_models.sql`. Set these server-side values and start `npm run remote:dev`:
 
 - `CLINICOS_REMOTE_MYSQL_URL`: remote receiver database URL.
 - `CLINICOS_REMOTE_ADMIN_TOKEN`: a random secret of at least 32 characters. Use it only for enrolling branches and reading oversight APIs.
@@ -23,6 +23,9 @@ The event envelope contains `eventId`, `branchId`, `aggregateType`, `aggregateId
 Remote admin APIs:
 
 - `GET /api/remote/branches`: enrolled branches and last received time/count.
+- `GET /api/remote/overview`: per-branch patient and visit totals, active visits, and visits awaiting POS.
+- `GET /api/remote/patients?branchId={uuid}&q={text}&limit=100`: searchable, branch-scoped patient profiles. Omit branchId to search across branches.
+- `GET /api/remote/visits?branchId={uuid}&status={status}&q={text}&limit=100`: searchable visits with patient identity, vitals, and consultation data. Omit branchId to search across branches.
 - `GET /api/remote/events?branchId={uuid}&limit=50`: recent raw events, limited to 200 per request.
 
-Both require the remote admin bearer token. These APIs provide an event inbox view; branch patient/visit projections, dashboard filters and operator controls remain future work.
+All remote admin APIs require the remote admin bearer token. Each raw event reports `projectionStatus` and `projectionError`; events without a supported read model are still durably accepted so one unsupported event does not block later branch sync. Dashboard date/location filters, a graphical remote console, and operator controls remain future work.

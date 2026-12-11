@@ -20,6 +20,101 @@ function bearer(request) {
   const match = /^Bearer\s+(\S{32,200})$/.exec(String(request.headers.authorization ?? ""));
   return match?.[1] ?? null;
 }
+function text(value, maxLength = 500) {
+  return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
+}
+function projectionError(message) {
+  return { status: "UNSUPPORTED", error: message.slice(0, 500) };
+}
+async function projectPatient(connection, branchId, patient, version) {
+  const patientId = text(patient?.id, 36);
+  const mrn = text(patient?.mrn, 40);
+  const firstName = text(patient?.firstName, 100);
+  const lastName = text(patient?.lastName, 100);
+  const phone = text(patient?.phone, 30);
+  const address = text(patient?.address, 500);
+  const assignedDoctor = text(patient?.doctor ?? patient?.assignedDoctor, 160);
+  if (!uuidPattern.test(patientId) || !mrn || !firstName || !lastName || !phone || !address || !assignedDoctor || !Number.isSafeInteger(Number(version)) || Number(version) < 1) {
+    return projectionError("Patient event is missing required profile fields or a valid version.");
+  }
+  const [rows] = await connection.execute(
+    "SELECT version FROM remote_clinic_patients WHERE branch_id = ? AND patient_id = ? FOR UPDATE",
+    [branchId, patientId],
+  );
+  if (rows[0] && Number(rows[0].version) >= Number(version)) return { status: "APPLIED", error: null };
+  if (rows[0]) {
+    await connection.execute(
+      `UPDATE remote_clinic_patients SET mrn = ?, first_name = ?, last_name = ?, phone = ?, address = ?, assigned_doctor = ?, version = ?
+       WHERE branch_id = ? AND patient_id = ?`,
+      [mrn, firstName, lastName, phone, address, assignedDoctor, version, branchId, patientId],
+    );
+  } else {
+    await connection.execute(
+      `INSERT INTO remote_clinic_patients
+       (branch_id, patient_id, mrn, first_name, last_name, phone, address, assigned_doctor, version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [branchId, patientId, mrn, firstName, lastName, phone, address, assignedDoctor, version],
+    );
+  }
+  return { status: "APPLIED", error: null };
+}
+async function projectEvent(connection, event) {
+  const { branchId, aggregateId, aggregateVersion, aggregateType, eventType } = event;
+  const payload = event.payload;
+  if (eventType === "clinic.patient-registered" && aggregateType === "clinic_patient") {
+    return projectPatient(connection, branchId, payload.patient, aggregateVersion);
+  }
+  if (eventType === "clinic.patient-registered" && aggregateType === "clinic_visit") {
+    const patientResult = await projectPatient(connection, branchId, payload.patient, 1);
+    if (patientResult.status !== "APPLIED") return patientResult;
+    const visit = payload.visit;
+    if (!visit || visit.id !== aggregateId || visit.patientId !== payload.patient?.id || !text(visit.chartNumber, 40) || !/^\d{4}-\d{2}-\d{2}$/.test(text(visit.visitDate, 10))) {
+      return projectionError("Visit registration event is missing its patient, chart number, or valid date.");
+    }
+    await connection.execute(
+      `INSERT INTO remote_clinic_visits
+       (branch_id, visit_id, patient_id, chart_number, visit_date, status, queue_token, version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE status = IF(version < VALUES(version), VALUES(status), status),
+         queue_token = IF(version < VALUES(version), VALUES(queue_token), queue_token),
+         version = GREATEST(version, VALUES(version))`,
+      [branchId, visit.id, visit.patientId, visit.chartNumber, visit.visitDate, text(visit.status, 40), text(visit.queueToken, 40) || null, aggregateVersion, event.occurredAt],
+    );
+    return { status: "APPLIED", error: null };
+  }
+  if (eventType === "clinic.patient-updated" && aggregateType === "clinic_patient") {
+    return projectPatient(connection, branchId, payload.patient, aggregateVersion);
+  }
+  if (!["clinic.vitals-recorded", "clinic.consultation-saved", "clinic.pos-sale-confirmed"].includes(eventType) || aggregateType !== "clinic_visit") {
+    return projectionError(`No remote read model is defined for ${eventType}.`);
+  }
+  const [visitRows] = await connection.execute(
+    "SELECT version FROM remote_clinic_visits WHERE branch_id = ? AND visit_id = ? FOR UPDATE",
+    [branchId, aggregateId],
+  );
+  if (!visitRows[0]) return projectionError("Visit must be registered before its clinical updates can be projected.");
+  if (Number(visitRows[0].version) >= aggregateVersion) return { status: "APPLIED", error: null };
+  if (eventType === "clinic.vitals-recorded") {
+    await connection.execute(
+      `UPDATE remote_clinic_visits SET status = ?, doctor_token = ?, vitals = ?, version = ?
+       WHERE branch_id = ? AND visit_id = ?`,
+      [text(payload.status, 40), text(payload.doctorToken, 40) || null, JSON.stringify(payload.measurements ?? {}), aggregateVersion, branchId, aggregateId],
+    );
+  } else if (eventType === "clinic.consultation-saved") {
+    await connection.execute(
+      `UPDATE remote_clinic_visits SET status = ?, consultation = ?, version = ?
+       WHERE branch_id = ? AND visit_id = ?`,
+      [text(payload.status, 40), JSON.stringify(payload.consultation ?? {}), aggregateVersion, branchId, aggregateId],
+    );
+  } else {
+    await connection.execute(
+      `UPDATE remote_clinic_visits SET status = ?, pos_sale_id = ?, version = ?
+       WHERE branch_id = ? AND visit_id = ?`,
+      [text(payload.status, 40), text(payload.saleId, 100) || null, aggregateVersion, branchId, aggregateId],
+    );
+  }
+  return { status: "APPLIED", error: null };
+}
 const requireRemoteAdmin = async (request, reply) => {
   if (!safeEqualToken(bearer(request), adminToken)) return reply.code(401).send({ error: "Remote administrator authentication is required." });
 };
@@ -54,6 +149,64 @@ app.get("/api/remote/branches", { preHandler: [requireRemoteAdmin] }, async () =
   return rows.map((row) => ({ ...row, active: Boolean(row.active), receivedEventCount: Number(row.receivedEventCount) }));
 });
 
+app.get("/api/remote/overview", { preHandler: [requireRemoteAdmin] }, async () => {
+  const [rows] = await pool.execute(
+    `SELECT b.branch_id AS branchId, b.branch_name AS branchName, b.active, b.last_received_at AS lastReceivedAt,
+       COALESCE(p.patient_count, 0) AS patientCount, COALESCE(v.visit_count, 0) AS visitCount,
+       COALESCE(v.active_visit_count, 0) AS activeVisitCount, COALESCE(v.awaiting_pos_count, 0) AS awaitingPosCount
+     FROM remote_clinic_branches b
+     LEFT JOIN (SELECT branch_id, COUNT(*) AS patient_count FROM remote_clinic_patients GROUP BY branch_id) p ON p.branch_id = b.branch_id
+     LEFT JOIN (SELECT branch_id, COUNT(*) AS visit_count,
+       SUM(status NOT IN ('COMPLETED', 'CANCELLED')) AS active_visit_count,
+       SUM(status = 'AWAITING_POS') AS awaiting_pos_count
+       FROM remote_clinic_visits GROUP BY branch_id) v ON v.branch_id = b.branch_id
+     ORDER BY b.branch_name`,
+  );
+  return rows.map((row) => ({ ...row, active: Boolean(row.active), patientCount: Number(row.patientCount), visitCount: Number(row.visitCount), activeVisitCount: Number(row.activeVisitCount), awaitingPosCount: Number(row.awaitingPosCount) }));
+});
+
+app.get("/api/remote/patients", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const branchId = String(request.query?.branchId ?? "").trim();
+  const q = text(String(request.query?.q ?? ""), 100);
+  const limit = Number(request.query?.limit ?? 100);
+  if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
+  const term = `%${q}%`;
+  const [rows] = await pool.execute(
+    `SELECT branch_id AS branchId, patient_id AS patientId, mrn, first_name AS firstName, last_name AS lastName,
+       phone, address, assigned_doctor AS assignedDoctor, version, updated_at AS updatedAt
+     FROM remote_clinic_patients
+     WHERE (? = '' OR branch_id = ?) AND (? = '' OR mrn LIKE ? OR first_name LIKE ? OR last_name LIKE ? OR phone LIKE ?)
+     ORDER BY updated_at DESC LIMIT ?`,
+    [branchId, branchId, q, term, term, term, term, limit],
+  );
+  return rows;
+});
+
+app.get("/api/remote/visits", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const branchId = String(request.query?.branchId ?? "").trim();
+  const status = text(String(request.query?.status ?? ""), 40);
+  const q = text(String(request.query?.q ?? ""), 100);
+  const limit = Number(request.query?.limit ?? 100);
+  if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
+  const term = `%${q}%`;
+  const [rows] = await pool.execute(
+    `SELECT v.branch_id AS branchId, v.visit_id AS visitId, v.patient_id AS patientId, v.chart_number AS chartNumber,
+       v.visit_date AS visitDate, v.status, v.queue_token AS queueToken, v.doctor_token AS doctorToken,
+       v.pos_sale_id AS posSaleId, v.version, v.vitals, v.consultation, v.created_at AS createdAt, v.updated_at AS updatedAt,
+       p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, b.branch_name AS branchName
+     FROM remote_clinic_visits v
+     JOIN remote_clinic_patients p ON p.branch_id = v.branch_id AND p.patient_id = v.patient_id
+     JOIN remote_clinic_branches b ON b.branch_id = v.branch_id
+     WHERE (? = '' OR v.branch_id = ?) AND (? = '' OR v.status = ?)
+       AND (? = '' OR v.chart_number LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ? OR p.phone LIKE ?)
+     ORDER BY v.visit_date DESC, v.created_at DESC LIMIT ?`,
+    [branchId, branchId, status, status, q, term, term, term, term, term, limit],
+  );
+  return rows;
+});
+
 app.get("/api/remote/events", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
   const branchId = String(request.query?.branchId ?? "").trim();
   const limit = Number(request.query?.limit ?? 50);
@@ -62,7 +215,8 @@ app.get("/api/remote/events", { preHandler: [requireRemoteAdmin] }, async (reque
   const [rows] = await pool.execute(
     `SELECT event_id AS eventId, branch_id AS branchId, aggregate_type AS aggregateType,
        aggregate_id AS aggregateId, aggregate_version AS aggregateVersion, event_type AS eventType,
-       occurred_at AS occurredAt, received_at AS receivedAt, payload
+       occurred_at AS occurredAt, received_at AS receivedAt, payload, projection_status AS projectionStatus,
+       projection_error AS projectionError
      FROM remote_clinic_events WHERE (? = '' OR branch_id = ?)
      ORDER BY received_at DESC, event_id DESC LIMIT ?`,
     [branchId, branchId, limit],
@@ -129,11 +283,12 @@ app.post("/api/branch-sync/events", async (request, reply) => {
       await connection.rollback();
       return reply.code(409).send({ error: `Expected aggregate version ${expectedVersion}.` });
     }
+    const projection = await projectEvent(connection, { ...event, branchId, aggregateId, aggregateVersion, aggregateType, eventType, occurredAt });
     await connection.execute(
       `INSERT INTO remote_clinic_events
-       (branch_id, event_id, aggregate_type, aggregate_id, aggregate_version, event_type, occurred_at, payload, payload_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [branchId, eventId, aggregateType, aggregateId, aggregateVersion, eventType, occurredAt, JSON.stringify(event.payload), payloadHash],
+       (branch_id, event_id, aggregate_type, aggregate_id, aggregate_version, event_type, occurred_at, payload, payload_hash, projection_status, projection_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [branchId, eventId, aggregateType, aggregateId, aggregateVersion, eventType, occurredAt, JSON.stringify(event.payload), payloadHash, projection.status, projection.error],
     );
     await connection.execute(
       "UPDATE remote_clinic_branches SET last_received_at = CURRENT_TIMESTAMP(3) WHERE branch_id = ?",
