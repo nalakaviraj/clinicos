@@ -13,7 +13,7 @@ type Chart = { patient: PatientRecord; visits: ChartVisit[] }
 
 function formatCalendarDate(value: string) { const [year, month, day] = value.slice(0, 10).split('-'); return `${day}/${month}/${year}` }
 
-export default function PatientsWorkspace({ api, token, canEdit, timezone }: { api: string; token: string; canEdit: boolean; timezone: string }) {
+export default function PatientsWorkspace({ api, token, canEdit, timezone, onVisitCreated }: { api: string; token: string; canEdit: boolean; timezone: string; onVisitCreated: (visit: { id: string; name: string; mrn: string; phone: string; visit: string; visitDate: string; stage: 'Waiting for vitals'; doctor: string; time: string; vitals: null }) => void }) {
   const [query, setQuery] = useState('')
   const [patients, setPatients] = useState<PatientRow[]>([])
   const [loading, setLoading] = useState(true)
@@ -21,6 +21,7 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone }: { a
   const [chartBusy, setChartBusy] = useState(false)
   const [editing, setEditing] = useState(false)
   const [notice, setNotice] = useState('')
+  const [checkInId, setCheckInId] = useState('')
 
   useEffect(() => {
     let active = true
@@ -66,10 +67,31 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone }: { a
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient details could not be saved.') }
   }
 
+  async function checkIn(patient: PatientRow) {
+    setNotice(''); setCheckInId(patient.id)
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+    const values = Object.fromEntries(parts.map(part => [part.type, part.value]))
+    const visitDate = `${values.year}-${values.month}-${values.day}`
+    try {
+      const response = await fetch(`${api}/api/patients/${patient.id}/check-in`, {
+        method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ visitDate }),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error ?? 'Patient could not be checked in.')
+      onVisitCreated({
+        id: result.id, name: `${patient.firstName} ${patient.lastName}`, mrn: patient.mrn, phone: patient.phone,
+        visit: result.chartNumber, visitDate: result.visitDate, stage: 'Waiting for vitals', doctor: patient.doctor,
+        time: new Date().toLocaleTimeString('en-LK', { timeZone: timezone, hour: '2-digit', minute: '2-digit' }), vitals: null,
+      })
+    } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient could not be checked in.') }
+    finally { setCheckInId('') }
+  }
+
   return <>
     <div className="panel patient-directory"><div className="panel-top"><div><h3>Patient records</h3><p>{loading ? 'Searching…' : `${patients.length} patients shown`}</p></div><input className="patient-search" aria-label="Search patient records" placeholder="Search name, MRN, ID, or phone" value={query} onChange={event => setQuery(event.target.value)} /></div>
       {notice && !chart && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
-      <div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>MRN</th><th>PATIENT ID</th><th>PHONE</th><th>VISITS</th><th>LAST VISIT</th><th></th></tr></thead><tbody>{patients.map(patient => <tr key={patient.id}><td><strong>{patient.firstName} {patient.lastName}</strong></td><td>{patient.mrn}</td><td>{patient.identityType === 'NOID' ? '—' : patient.identityNumber}</td><td>{patient.phone}</td><td>{patient.visitCount}</td><td>{patient.lastVisitAt ? formatCalendarDate(patient.lastVisitAt) : '—'}</td><td><button className="row-action" onClick={() => void openChart(patient.id)}>{chartBusy ? 'Loading…' : 'Open chart →'}</button></td></tr>)}</tbody></table>{!loading && patients.length === 0 && <div className="empty">No patient records match this search.</div>}</div>
+      <div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>MRN</th><th>PATIENT ID</th><th>PHONE</th><th>VISITS</th><th>LAST VISIT</th><th>ACTIONS</th></tr></thead><tbody>{patients.map(patient => <tr key={patient.id}><td><strong>{patient.firstName} {patient.lastName}</strong></td><td>{patient.mrn}</td><td>{patient.identityType === 'NOID' ? '—' : patient.identityNumber}</td><td>{patient.phone}</td><td>{patient.visitCount}</td><td>{patient.lastVisitAt ? formatCalendarDate(patient.lastVisitAt) : '—'}</td><td><button className="row-action" onClick={() => void openChart(patient.id)}>{chartBusy ? 'Loading…' : 'Open chart'}</button>{canEdit && <button className="row-action" disabled={Boolean(checkInId)} onClick={() => void checkIn(patient)}>{checkInId === patient.id ? 'Checking in…' : ' · Check in →'}</button>}</td></tr>)}</tbody></table>{!loading && patients.length === 0 && <div className="empty">No patient records match this search.</div>}</div>
     </div>
     {chart && <div className="overlay" onMouseDown={event => { if (event.target === event.currentTarget) { setChart(null); setEditing(false) } }}><div className="dialog patient-chart-dialog"><div className="dialog-head"><div><div className="eyebrow">PATIENT CHART · {chart.patient.mrn}</div><h2>{chart.patient.firstName} {chart.patient.lastName}</h2><p>{chart.patient.phone} · {chart.visits.length} visits recorded</p></div><button onClick={() => { setChart(null); setEditing(false) }} aria-label="Close">×</button></div>
       {notice && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}

@@ -94,8 +94,8 @@ async function projectEvent(connection, event) {
   if (eventType === "clinic.patient-registered" && aggregateType === "clinic_patient") {
     return projectPatient(connection, branchId, payload.patient, aggregateVersion);
   }
-  if (eventType === "clinic.patient-registered" && aggregateType === "clinic_visit") {
-    const patientResult = await projectPatient(connection, branchId, payload.patient, 1);
+  if (["clinic.patient-registered", "clinic.visit-opened"].includes(eventType) && aggregateType === "clinic_visit") {
+    const patientResult = await projectPatient(connection, branchId, payload.patient, Number(payload.patient?.version ?? 1));
     if (patientResult.status !== "APPLIED") return patientResult;
     const visit = payload.visit;
     if (!visit || visit.id !== aggregateId || visit.patientId !== payload.patient?.id || !text(visit.chartNumber, 40) || !/^\d{4}-\d{2}-\d{2}$/.test(text(visit.visitDate, 10))) {

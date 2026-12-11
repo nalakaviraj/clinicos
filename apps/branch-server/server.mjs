@@ -983,6 +983,63 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
   return { patient: patients[0], visits: visits.map((visit) => ({ ...visit, prescriptionItems: prescriptionMap.get(visit.consultationId) ?? [] })) };
 });
 
+app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
+  const visitDate = String(request.body?.visitDate ?? todayInTimezone(await getBranchTimezone())).trim();
+  if (!isCalendarDate(visitDate) || visitDate > todayInTimezone(await getBranchTimezone())) {
+    return reply.code(400).send({ error: "Visit date must be a valid branch-local date that is not in the future." });
+  }
+  const connection = await pool.getConnection();
+  const visitId = randomUUID();
+  const chartSuffix = randomUUID().split("-")[0].toUpperCase();
+  const chartNumber = `CH-${chartSuffix}`;
+  const queueToken = `V-${chartSuffix.slice(0, 6)}`;
+  const eventId = randomUUID();
+  try {
+    await connection.beginTransaction();
+    const [patients] = await connection.execute(
+      `SELECT id, branch_id AS branchId, mrn, first_name AS firstName, last_name AS lastName,
+        phone, address, assigned_doctor AS doctor, version
+       FROM clinic_patients WHERE id = ? AND branch_id = ? FOR UPDATE`,
+      [request.params.patientId, branchId],
+    );
+    const patient = patients[0];
+    if (!patient) {
+      await connection.rollback();
+      return reply.code(404).send({ error: "Patient was not found at this branch." });
+    }
+    const [activeVisits] = await connection.execute(
+      `SELECT chart_number AS chartNumber, status FROM clinic_visits
+       WHERE patient_id = ? AND branch_id = ? AND status IN ('WAITING_VITALS', 'WAITING_DOCTOR', 'AWAITING_POS')
+       ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+      [patient.id, branchId],
+    );
+    if (activeVisits[0]) {
+      await connection.rollback();
+      return reply.code(409).send({ error: `This patient already has an active visit (${activeVisits[0].chartNumber}, ${activeVisits[0].status.replaceAll('_', ' ').toLowerCase()}).` });
+    }
+    await connection.execute(
+      `INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, visit_date, version)
+       VALUES (?, ?, ?, 'WAITING_VITALS', ?, ?, ?, 1)`,
+      [visitId, branchId, patient.id, chartNumber, queueToken, visitDate],
+    );
+    const visit = { id: visitId, patientId: patient.id, branchId, chartNumber, queueToken, visitDate, status: "WAITING_VITALS" };
+    const eventPayload = { type: "clinic.visit-opened", branchId, patient, visit };
+    await connection.execute(
+      `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+       VALUES (?, ?, 'clinic_visit', ?, 1, 'clinic.visit-opened', ?)`,
+      [eventId, branchId, visitId, JSON.stringify(eventPayload)],
+    );
+    await connection.commit();
+    return reply.code(201).send({ ...visit, patient, eventId });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error, patientId: request.params.patientId }, "Existing-patient check-in failed");
+    return reply.code(409).send({ error: "Patient could not be checked in. Reload the patient chart and try again." });
+  } finally {
+    connection.release();
+  }
+});
+
 app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
