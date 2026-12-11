@@ -131,7 +131,7 @@ async function dispatchOutboxBatch() {
         signal: AbortSignal.timeout(20_000),
       });
       if (!response.ok) {
-        terminal = [400, 404, 409, 422].includes(response.status);
+        terminal = [400, 404, 422].includes(response.status);
         failure = `Remote sync endpoint returned HTTP ${response.status}.`;
       } else {
         let acknowledgement;
