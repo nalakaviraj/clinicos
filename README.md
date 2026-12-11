@@ -25,7 +25,7 @@ Run `npm install` and `npm run dev`, then open the local address printed by Vite
 
 ## Desktop client shell
 
-Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used.
+Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. On a client computer, open “Connect this computer to a branch server” on the sign-in screen, enter the branch server address (for example `http://192.168.1.20:3001`), and use “Check and connect” before signing in.
 
 ## Remote oversight console
 

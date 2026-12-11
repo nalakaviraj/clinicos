@@ -12,7 +12,8 @@ type Patient = { id: string; name: string; mrn: string; phone: string; visit: st
 type AuthUser = { id: string; branchId: string; email: string; fullName: string; role: 'receptionist' | 'doctor' | 'admin' }
 type DoctorOption = { id: string; fullName: string }
 type View = 'Dashboard' | 'Active chart' | 'Patients' | 'Vitals' | 'Consultations' | 'Billing' | 'Reports' | 'Settings'
-const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? (window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : `${window.location.protocol}//${window.location.hostname}:3001`)
+const savedBranchApi = localStorage.getItem('clinicos_branch_api_url')
+const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? savedBranchApi ?? (window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : `${window.location.protocol}//${window.location.hostname}:3001`)
 const nav: { group: string; items: View[] }[] = [
   { group: 'WORKSPACE', items: ['Dashboard', 'Active chart'] },
   { group: 'CLINICAL', items: ['Patients', 'Vitals', 'Consultations'] },
@@ -50,6 +51,7 @@ function App() {
   const [authChecking, setAuthChecking] = useState(true)
   const [loginNotice, setLoginNotice] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
+  const [connectionBusy, setConnectionBusy] = useState(false)
 
   useEffect(() => {
     let active = true
@@ -119,6 +121,33 @@ function App() {
     } catch {
       setLoginNotice('Cannot reach the branch server. Check that it is running on this computer.')
     } finally { setLoginBusy(false) }
+  }
+
+  async function configureBranchServer(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setConnectionBusy(true); setLoginNotice('')
+    const form = new FormData(event.currentTarget)
+    let target: URL
+    try {
+      target = new URL(String(form.get('branchServerUrl')).trim())
+      if (!['http:', 'https:'].includes(target.protocol) || target.pathname !== '/' || target.search || target.hash) throw new Error()
+    } catch {
+      setLoginNotice('Enter the branch server address, for example http://192.168.1.20:3001.')
+      setConnectionBusy(false)
+      return
+    }
+    const address = target.origin
+    try {
+      const response = await fetch(`${address}/api/health`)
+      if (!response.ok) throw new Error('The address responded, but it is not a clinicOS branch server.')
+      const health = await response.json()
+      if (!health.ok || !health.branchId) throw new Error('The address responded, but it is not a clinicOS branch server.')
+      localStorage.setItem('clinicos_branch_api_url', address)
+      sessionStorage.removeItem('clinicos_session')
+      window.location.reload()
+    } catch (error) {
+      setLoginNotice(error instanceof Error ? error.message : 'Could not reach that branch server. Check the address and network.')
+    } finally { setConnectionBusy(false) }
   }
 
   async function signOut() {
@@ -223,7 +252,7 @@ function App() {
   }
   const title = view === 'Dashboard' ? `Good morning, ${authUser?.fullName.split(' ')[0] ?? 'there'}` : view === 'Billing' ? 'Billing handoffs' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : view === 'Billing' ? 'Track consultation bills through the existing POS system.' : `Manage ${view.toLowerCase()} at this branch.`
-  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} busy={loginBusy || authChecking} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
+  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
   const visibleNav = nav.map(section => ({ ...section, items: section.items.filter(item => item !== 'Billing' || ['receptionist', 'admin'].includes(authUser.role)) })).filter(section => section.items.length > 0)
   return <div className="app-shell">
     <aside className={`sidebar ${showMenu ? 'mobile-open' : ''}`}>
@@ -253,6 +282,6 @@ function App() {
       </div><div className="dialog-actions consultation-actions"><button type="button" className="secondary" onClick={() => setShowConsultation(false)}>Cancel</button><button className="primary" type="submit">Save consultation →</button></div></form></div></div>}
   </div>
 }
-function LoginPage({onSubmit,busy,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;busy:boolean;notice:string}){return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="alert">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form><small>Use an account created by your branch administrator.</small></section></main>}
+function LoginPage({onSubmit,onConfigure,busy,connectionBusy,branchApi,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onConfigure:(event:FormEvent<HTMLFormElement>)=>void;busy:boolean;connectionBusy:boolean;branchApi:string;notice:string}){return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="alert">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form><details className="login-server-config"><summary>Connect this computer to a branch server</summary><p>Enter the address provided by your branch administrator.</p><form onSubmit={onConfigure}><label>Branch server address<input name="branchServerUrl" type="url" defaultValue={branchApi} placeholder="http://192.168.1.20:3001" required /></label><button className="secondary login-submit" type="submit" disabled={connectionBusy}>{connectionBusy ? 'Checking server…' : 'Check and connect'}</button></form></details><small>Use an account created by your branch administrator.</small></section></main>}
 function Stat({label,value,detail,icon,tone}:{label:string;value:number;detail:string;icon:string;tone:string}){return <div className="stat"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}<span>↗</span></div><div className="stat-detail">{detail}</div></div>}
 export default App
