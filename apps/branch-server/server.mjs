@@ -19,7 +19,7 @@ const sessionHours = 8;
 const loginAttempts = new Map();
 let medicineSyncRunning = false;
 let remoteSyncRunning = false;
-await app.register(cors, {
+app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)),
 });
 
