@@ -648,7 +648,7 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
     collection.push({ externalProductId: item.externalProductId, medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
     byConsultation.set(item.consultationId, collection);
   }
-  return handoffs.map((handoff) => ({ ...handoff, prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
+  return handoffs.map((handoff) => ({ ...handoff, isFreeConsultation: Boolean(handoff.isFreeConsultation), prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
 });
 
 // The POS service posts its committed sale ID here. Retries are safe for the same sale.

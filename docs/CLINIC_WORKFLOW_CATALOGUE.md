@@ -25,8 +25,8 @@
 
 | Action | Actor / permission | Input and validation | Saved effect | Retry and failure behavior |
 | --- | --- | --- | --- | --- |
-| Read POS handoffs | Branch receptionist/admin session | Only visits in the branch with `AWAITING_POS`; response includes patient, consultation and prescription lines. | Read only; POS owns sale, payment and stock changes. | Repeating the read is safe. |
-| Confirm POS sale | POS service with `CLINICOS_POS_CALLBACK_TOKEN`, or authorized receptionist/admin session | Visit must still be awaiting POS; sale/transaction ID required. Callback bearer token is a server secret of at least 32 characters and is accepted only on the POS sale endpoint. | Store the unique branch sale ID, set visit `COMPLETED`, increment version, and append `clinic.pos-sale-confirmed` to the outbox in one transaction. | Same visit and sale ID returns the already completed result. A conflicting sale ID or visit state is rejected. If the response is lost, retry with the same ID. |
+| Read POS handoffs | Branch receptionist/admin session; Billing view | Only visits in the branch with `AWAITING_POS`; response includes patient, consultation and prescription lines. | Read only; POS owns sale, payment and stock changes. | Repeating the read is safe. The UI supports queue search and refresh. |
+| Confirm POS sale | POS service with `CLINICOS_POS_CALLBACK_TOKEN`, or authorized receptionist/admin session in Billing view | Complete the sale in POS first. Visit must still be awaiting POS; sale/transaction ID required. Callback bearer token is a server secret of at least 32 characters and is accepted only on the POS sale endpoint. | Store the unique branch sale ID, set visit `COMPLETED`, increment version, and append `clinic.pos-sale-confirmed` to the outbox in one transaction. | Same visit and sale ID returns the already completed result. A conflicting sale ID or visit state is rejected. If the response is lost, retry with the same ID. |
 
 ## Registration rules — current code
 
