@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 type Branch = { branchId: string; branchName: string; active: boolean; lastReceivedAt: string | null; patientCount: number; visitCount: number; activeVisitCount: number; awaitingPosCount: number }
 type Patient = { branchId: string; patientId: string; mrn: string; firstName: string; lastName: string; phone: string; assignedDoctor: string; updatedAt: string }
@@ -20,8 +20,10 @@ function freshness(value: string | null, active: boolean) {
 }
 function App() {
   const [apiUrl, setApiUrl] = useState(apiDefault)
-  const [token, setToken] = useState('')
-  const [tokenInput, setTokenInput] = useState('')
+  const [authenticated, setAuthenticated] = useState(false)
+  const [authChecking, setAuthChecking] = useState(true)
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [view, setView] = useState<View>('Overview')
   const [branches, setBranches] = useState<Branch[]>([])
   const [patients, setPatients] = useState<Patient[]>([])
@@ -36,18 +38,19 @@ function App() {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [selectedVisit, setSelectedVisit] = useState<Visit | null>(null)
+  const [loginBusy, setLoginBusy] = useState(false)
 
   const api = apiUrl.trim().replace(/\/$/, '')
-  const headers = useMemo(() => ({ Authorization: `Bearer ${token}` }), [token])
   const load = useCallback(async () => {
-    if (!token) return
+    if (!authenticated) return
     setLoading(true); setError('')
     try {
       const overviewParams = new URLSearchParams()
       if (fromDate) overviewParams.set('fromDate', fromDate)
       if (toDate) overviewParams.set('toDate', toDate)
-      const response = await fetch(`${api}/api/remote/overview?${overviewParams}`, { headers })
-      if (!response.ok) throw new Error(response.status === 401 ? 'Remote admin token was rejected.' : 'Could not load remote branch data.')
+      const response = await fetch(`${api}/api/remote/overview?${overviewParams}`, { credentials: 'include' })
+      if (response.status === 401) { setAuthenticated(false); throw new Error('Your remote session expired. Sign in again.') }
+      if (!response.ok) throw new Error('Could not load remote branch data.')
       const rows: Branch[] = await response.json()
       setBranches(rows)
       const visitParams = new URLSearchParams({ limit: '100' })
@@ -64,23 +67,43 @@ function App() {
       if (toDate) eventParams.set('toDate', toDate)
       if (projectionStatus) eventParams.set('projectionStatus', projectionStatus)
       const [visitRows, patientRows, eventRows] = await Promise.all([
-        fetch(`${api}/api/remote/visits?${visitParams}`, { headers }),
-        fetch(`${api}/api/remote/patients?${patientParams}`, { headers }),
-        fetch(`${api}/api/remote/events?${eventParams}`, { headers }),
+        fetch(`${api}/api/remote/visits?${visitParams}`, { credentials: 'include' }),
+        fetch(`${api}/api/remote/patients?${patientParams}`, { credentials: 'include' }),
+        fetch(`${api}/api/remote/events?${eventParams}`, { credentials: 'include' }),
       ])
+      if ([visitRows, patientRows, eventRows].some(row => row.status === 401)) { setAuthenticated(false); throw new Error('Your remote session expired. Sign in again.') }
       if (!visitRows.ok || !patientRows.ok || !eventRows.ok) throw new Error('Could not load remote oversight records.')
       setVisits(await visitRows.json()); setPatients(await patientRows.json()); setEvents(await eventRows.json())
     } catch (err) { setError(err instanceof Error ? err.message : 'Remote server is unavailable.') }
     finally { setLoading(false) }
-  }, [api, branchId, fromDate, headers, projectionStatus, query, status, toDate, token])
+  }, [api, authenticated, branchId, fromDate, projectionStatus, query, status, toDate])
 
-  useEffect(() => { if (token) void load() }, [token])
-  function connect(event: React.FormEvent) { event.preventDefault(); if (tokenInput.trim().length < 32) { setError('Enter the remote admin token (at least 32 characters).'); return } setError(''); setToken(tokenInput.trim()); setTokenInput('') }
-  function disconnect() { setToken(''); setBranches([]); setVisits([]); setPatients([]); setEvents([]); setView('Overview') }
+  useEffect(() => {
+    let active = true
+    fetch(`${apiDefault}/api/remote/auth/me`, { credentials: 'include' }).then(response => {
+      if (active) setAuthenticated(response.ok)
+    }).catch(() => { if (active) setAuthenticated(false) }).finally(() => { if (active) setAuthChecking(false) })
+    return () => { active = false }
+  }, [])
+  useEffect(() => { if (authenticated) void load() }, [authenticated])
+  async function connect(event: React.FormEvent) {
+    event.preventDefault(); setError(''); setLoginBusy(true)
+    try {
+      const response = await fetch(`${api}/api/remote/auth/login`, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) })
+      const result = await response.json()
+      if (!response.ok) { setError(result.error ?? 'Sign in failed.'); return }
+      setPassword(''); setAuthenticated(true)
+    } catch { setError('Could not reach the remote server. Check its URL and connection.') }
+    finally { setLoginBusy(false) }
+  }
+  async function disconnect() {
+    try { await fetch(`${api}/api/remote/auth/logout`, { method: 'POST', credentials: 'include' }) } catch { /* Clear the page state even when the server is unavailable. */ }
+    setAuthenticated(false); setBranches([]); setVisits([]); setPatients([]); setEvents([]); setView('Overview')
+  }
   const totals = branches.reduce((sum, branch) => ({ branches: sum.branches + 1, patients: sum.patients + branch.patientCount, visits: sum.visits + branch.visitCount, active: sum.active + branch.activeVisitCount, pos: sum.pos + branch.awaitingPosCount }), { branches: 0, patients: 0, visits: 0, active: 0, pos: 0 })
   const branchName = (id: string) => branches.find(branch => branch.branchId === id)?.branchName ?? 'Unknown branch'
 
-  if (!token) return <main className="connect-shell"><form className="connect-card" onSubmit={connect}><div className="brand-mark">C</div><span className="eyebrow">CLINICOS NETWORK</span><h1>Branch oversight</h1><p>Connect to the remote ClinicOS server to monitor branch activity and synced records.</p><label>Remote server URL<input value={apiUrl} onChange={event => setApiUrl(event.target.value)} placeholder="https://remote.example.com" /></label><label>Remote admin token<input type="password" value={tokenInput} onChange={event => setTokenInput(event.target.value)} autoComplete="current-password" placeholder="Paste your server token" /></label>{error && <div className="error-note">{error}</div>}<button className="button primary full">Connect securely <span>→</span></button><small>Token stays in memory in this tab and clears when you disconnect or close it. Use HTTPS outside local development.</small></form></main>
+  if (!authenticated) return <main className="connect-shell"><form className="connect-card" onSubmit={connect}><div className="brand-mark">C</div><span className="eyebrow">CLINICOS NETWORK</span><h1>Branch oversight</h1><p>Sign in to monitor branch activity and synced records.</p><label>Remote server URL<input value={apiUrl} onChange={event => setApiUrl(event.target.value)} placeholder="https://remote.example.com" /></label><label>Email<input type="email" value={email} onChange={event => setEmail(event.target.value)} autoComplete="username" required placeholder="admin@example.com" /></label><label>Password<input type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" required placeholder="Remote console password" /></label>{error && <div className="error-note">{authChecking ? 'Checking your session…' : error}</div>}<button className="button primary full" disabled={loginBusy || authChecking}>{authChecking ? 'Checking session…' : loginBusy ? 'Signing in…' : 'Sign in securely'} <span>→</span></button><small>Sign-in sessions expire after eight hours. Use HTTPS outside local development.</small></form></main>
 
   return <div className="layout">
     <aside className="sidebar"><div className="brand"><div className="brand-mark">C</div><div><strong>clinic<span>OS</span></strong><small>NETWORK CONSOLE</small></div></div><div className="network-state"><i /> Remote server connected</div><nav>{(['Overview', 'Visits', 'Patients', 'Sync activity'] as View[]).map((item, index) => <button key={item} className={`nav-item ${view === item ? 'active' : ''}`} onClick={() => setView(item)}><span>{['◫', '▤', '♙', '↻'][index]}</span>{item}{item === 'Visits' && <em>{totals.active}</em>}{item === 'Sync activity' && events.some(event => event.projectionStatus === 'UNSUPPORTED') && <em>{events.filter(event => event.projectionStatus === 'UNSUPPORTED').length}</em>}</button>)}</nav><div className="side-foot"><div className="side-lock">⌑ <span>Read-only oversight</span></div><button onClick={disconnect}>Disconnect server <span>↗</span></button></div></aside>

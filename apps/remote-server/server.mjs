@@ -1,7 +1,7 @@
 import Fastify from "fastify";
 import cors from "@fastify/cors";
 import mysql from "mysql2/promise";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
 const mysqlUrl = process.env.CLINICOS_REMOTE_MYSQL_URL;
 const adminToken = String(process.env.CLINICOS_REMOTE_ADMIN_TOKEN ?? "").trim();
@@ -10,9 +10,18 @@ if (adminToken.length < 32) throw new Error("Set CLINICOS_REMOTE_ADMIN_TOKEN to 
 
 const pool = mysql.createPool(mysqlUrl);
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 });
+const remoteAdminEmail = String(process.env.CLINICOS_REMOTE_ADMIN_EMAIL ?? "").trim().toLowerCase();
+const remoteAdminPasswordHash = process.env.CLINICOS_REMOTE_ADMIN_PASSWORD
+  ? createHash("sha256").update(process.env.CLINICOS_REMOTE_ADMIN_PASSWORD).digest()
+  : null;
+const remoteSessions = new Map();
+const loginFailures = new Map();
+const sessionLifetimeMs = 8 * 60 * 60 * 1000;
+const sessionCookie = "clinicos_remote_session";
+const cookieSecure = String(process.env.CLINICOS_REMOTE_COOKIE_SECURE ?? (process.env.NODE_ENV === "production")).toLowerCase() === "true";
 const remoteWebOrigins = String(process.env.CLINICOS_REMOTE_WEB_ORIGIN ?? "http://127.0.0.1:5174")
   .split(",").map((origin) => origin.trim()).filter(Boolean);
-await app.register(cors, { origin: remoteWebOrigins, methods: ["GET", "POST", "PUT", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
+await app.register(cors, { origin: remoteWebOrigins, credentials: true, methods: ["GET", "POST", "PUT", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function hashToken(value) { return createHash("sha256").update(value).digest(); }
@@ -23,6 +32,17 @@ function safeEqualToken(provided, expected) {
 function bearer(request) {
   const match = /^Bearer\s+(\S{32,200})$/.exec(String(request.headers.authorization ?? ""));
   return match?.[1] ?? null;
+}
+function cookieValue(request, name) {
+  const cookies = String(request.headers.cookie ?? "").split(";");
+  for (const cookie of cookies) {
+    const [key, ...parts] = cookie.trim().split("=");
+    if (key === name) return parts.join("=");
+  }
+  return "";
+}
+function sessionCookieHeader(value, maxAge) {
+  return `${sessionCookie}=${value}; Path=/api/remote; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${cookieSecure ? "; Secure" : ""}`;
 }
 function text(value, maxLength = 500) {
   return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
@@ -126,10 +146,56 @@ async function projectEvent(connection, event) {
   return { status: "APPLIED", error: null };
 }
 const requireRemoteAdmin = async (request, reply) => {
-  if (!safeEqualToken(bearer(request), adminToken)) return reply.code(401).send({ error: "Remote administrator authentication is required." });
+  if (safeEqualToken(bearer(request), adminToken)) return;
+  const cookie = cookieValue(request, sessionCookie);
+  if (/^[a-f0-9]{64}$/.test(cookie)) {
+    const key = hashToken(cookie).toString("hex");
+    const expiresAt = remoteSessions.get(key);
+    if (expiresAt && expiresAt > Date.now()) return;
+    if (expiresAt) remoteSessions.delete(key);
+  }
+  return reply.code(401).send({ error: "Remote administrator authentication is required." });
 };
 
 app.get("/api/health", async () => ({ ok: true, mode: "remote-receiver" }));
+
+app.post("/api/remote/auth/login", async (request, reply) => {
+  const email = String(request.body?.email ?? "").trim().toLowerCase();
+  const password = String(request.body?.password ?? "");
+  if (!remoteAdminEmail || !remoteAdminPasswordHash) {
+    return reply.code(503).send({ error: "Configure CLINICOS_REMOTE_ADMIN_EMAIL and CLINICOS_REMOTE_ADMIN_PASSWORD on the remote server first." });
+  }
+  const loginKey = request.ip;
+  const attempts = loginFailures.get(loginKey);
+  if (attempts && attempts.resetAt > Date.now() && attempts.count >= 5) {
+    return reply.code(429).send({ error: "Too many sign-in attempts. Wait 15 minutes and try again." });
+  }
+  const passwordHash = createHash("sha256").update(password).digest();
+  const emailMatches = timingSafeEqual(createHash("sha256").update(email).digest(), createHash("sha256").update(remoteAdminEmail).digest());
+  const passwordMatches = timingSafeEqual(passwordHash, remoteAdminPasswordHash);
+  if (!emailMatches || !passwordMatches) {
+    const current = attempts && attempts.resetAt > Date.now() ? attempts : { count: 0, resetAt: Date.now() + 15 * 60 * 1000 };
+    current.count += 1;
+    loginFailures.set(loginKey, current);
+    return reply.code(401).send({ error: "Email or password is incorrect." });
+  }
+  loginFailures.delete(loginKey);
+  const token = randomBytes(32).toString("hex");
+  const key = hashToken(token).toString("hex");
+  const expiresAt = Date.now() + sessionLifetimeMs;
+  remoteSessions.set(key, expiresAt);
+  for (const [sessionKey, expiry] of remoteSessions) if (expiry <= Date.now()) remoteSessions.delete(sessionKey);
+  reply.header("Set-Cookie", sessionCookieHeader(token, Math.floor(sessionLifetimeMs / 1000)));
+  return { authenticated: true, expiresAt: new Date(expiresAt).toISOString() };
+});
+
+app.get("/api/remote/auth/me", { preHandler: [requireRemoteAdmin] }, async () => ({ authenticated: true }));
+app.post("/api/remote/auth/logout", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const cookie = cookieValue(request, sessionCookie);
+  if (/^[a-f0-9]{64}$/.test(cookie)) remoteSessions.delete(hashToken(cookie).toString("hex"));
+  reply.header("Set-Cookie", sessionCookieHeader("", 0));
+  return { authenticated: false };
+});
 
 app.put("/api/remote/branches/:branchId", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
   const branchId = String(request.params.branchId ?? "");

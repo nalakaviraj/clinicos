@@ -7,11 +7,13 @@ The branch server owns clinical writes. It sends each committed outbox event to 
 Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, then `db/013_remote_clinic_read_models.sql`. Set these server-side values and start `npm run remote:dev`:
 
 - `CLINICOS_REMOTE_MYSQL_URL`: remote receiver database URL.
-- `CLINICOS_REMOTE_ADMIN_TOKEN`: a random secret of at least 32 characters. Use it only for enrolling branches and reading oversight APIs.
+- `CLINICOS_REMOTE_ADMIN_TOKEN`: a random secret of at least 32 characters. Use it for enrolling branches and non-browser service clients.
+- `CLINICOS_REMOTE_ADMIN_EMAIL` and `CLINICOS_REMOTE_ADMIN_PASSWORD`: operator sign-in credentials for the remote console. Keep these in the remote server environment. Sign-in is limited to five failed attempts per IP per 15-minute window.
 - Optionally set `CLINICOS_REMOTE_SERVER_HOST` and `CLINICOS_REMOTE_SERVER_PORT`. Defaults are `127.0.0.1:3002`; deploy behind a TLS reverse proxy for branch access.
 - Set `CLINICOS_REMOTE_WEB_ORIGIN` to the remote console origin (comma-separated if needed); local development defaults to `http://127.0.0.1:5174`.
+- `CLINICOS_REMOTE_COOKIE_SECURE` defaults to true in production and false otherwise. Keep it enabled behind HTTPS.
 
-Start the remote oversight interface in another terminal with `npm run remote:ui`, then open `http://127.0.0.1:5174`. Enter the remote API URL and admin token on the connection screen. The token stays in page memory and clears when the console disconnects or its tab closes. Use HTTPS for hosted deployments. The console provides branch summaries, searchable visits and patients, and read-only clinical detail views.
+Start the remote oversight interface in another terminal with `npm run remote:ui`, then open `http://127.0.0.1:5174`. Enter the remote API URL and operator email/password on the sign-in screen. The server issues an eight-hour HttpOnly session cookie; session records are held in memory and are invalidated when the receiver restarts. Use HTTPS for hosted deployments. The console provides branch summaries, searchable visits and patients, and read-only clinical detail views.
 
 ## Enroll a branch
 
