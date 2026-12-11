@@ -10,9 +10,11 @@
   },
   "scripts": {
     "dev": "npm run dev --workspace branch-web",
+    "remote:ui": "npm run dev --workspace remote-web",
+    "remote:build": "npm run build --workspace remote-web",
     "branch:dev": "node apps/branch-server/server.mjs",
     "remote:dev": "node apps/remote-server/server.mjs",
-    "build": "npm run build --workspace branch-web",
+    "build": "npm run build --workspace branch-web && npm run build --workspace remote-web",
     "desktop": "electron apps/desktop/main.mjs",
     "desktop:dev": "node scripts/desktop-dev.mjs",
     "package:win": "npm run build && electron-builder --win nsis --x64",

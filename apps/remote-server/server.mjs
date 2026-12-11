@@ -1,4 +1,5 @@
 import Fastify from "fastify";
+import cors from "@fastify/cors";
 import mysql from "mysql2/promise";
 import { createHash, timingSafeEqual } from "node:crypto";
 
@@ -9,6 +10,9 @@ if (adminToken.length < 32) throw new Error("Set CLINICOS_REMOTE_ADMIN_TOKEN to 
 
 const pool = mysql.createPool(mysqlUrl);
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 });
+const remoteWebOrigins = String(process.env.CLINICOS_REMOTE_WEB_ORIGIN ?? "http://127.0.0.1:5174")
+  .split(",").map((origin) => origin.trim()).filter(Boolean);
+await app.register(cors, { origin: remoteWebOrigins, methods: ["GET", "POST", "PUT", "OPTIONS"], allowedHeaders: ["Authorization", "Content-Type"] });
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function hashToken(value) { return createHash("sha256").update(value).digest(); }
