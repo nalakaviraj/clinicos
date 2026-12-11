@@ -15,6 +15,7 @@ const app = Fastify({ logger: true, bodyLimit: 32 * 1024 });
 const scryptAsync = promisify(scrypt);
 const sessionHours = 8;
 const loginAttempts = new Map();
+let medicineSyncRunning = false;
 await app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)),
 });
@@ -223,6 +224,123 @@ app.patch("/api/settings/branch", { preHandler: [requireRoles("admin")] }, async
   return { branchId, branchName, timezone };
 });
 
+function medicineBillingConfig() {
+  const baseUrl = String(process.env.EXTERNAL_BILLING_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  const token = String(process.env.EXTERNAL_BILLING_SYNC_TOKEN ?? "").trim();
+  if (!baseUrl || !token) return { configured: false, baseUrl: null, token: null, sourceHost: null };
+  try {
+    const parsed = new URL(baseUrl);
+    const localHttp = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+    if (parsed.protocol !== "https:" && !localHttp) return { configured: false, baseUrl: null, token: null, sourceHost: null };
+    return { configured: true, baseUrl, token, sourceHost: parsed.host };
+  } catch {
+    return { configured: false, baseUrl: null, token: null, sourceHost: null };
+  }
+}
+
+app.get("/api/medicines", { preHandler: [requireRoles("doctor", "admin")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim();
+  if (query.length > 100) return reply.code(400).send({ error: "Medicine search must be 100 characters or fewer." });
+  const escaped = query.replace(/[\\%_]/g, "\\$&");
+  const [rows] = await pool.execute(
+    `SELECT external_product_id AS externalProductId, sku, name, generic_name AS genericName,
+       unit, category, selling_price AS sellingPrice, available_stock AS availableStock
+     FROM clinic_medicines
+     WHERE branch_id = ? AND is_active = TRUE
+       AND (? = '' OR name LIKE ? OR COALESCE(generic_name, '') LIKE ? OR COALESCE(sku, '') LIKE ?)
+     ORDER BY name LIMIT 50`,
+    [branchId, query, `%${escaped}%`, `%${escaped}%`, `%${escaped}%`],
+  );
+  return rows.map((row) => ({ ...row, externalProductId: Number(row.externalProductId), sellingPrice: Number(row.sellingPrice), availableStock: Number(row.availableStock) }));
+});
+
+app.get("/api/settings/medicine-sync", { preHandler: [requireRoles("admin")] }, async () => {
+  const [rows] = await pool.execute(
+    "SELECT last_synced_at AS lastSyncedAt, medication_count AS medicationCount, last_status AS lastStatus, last_error AS lastError FROM clinic_medicine_sync_state WHERE branch_id = ? LIMIT 1",
+    [branchId],
+  );
+  const config = medicineBillingConfig();
+  return { configured: config.configured, sourceHost: config.sourceHost, ...(rows[0] ?? { lastSyncedAt: null, medicationCount: 0, lastStatus: null, lastError: null }) };
+});
+
+app.post("/api/settings/medicine-sync", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  if (medicineSyncRunning) return reply.code(409).send({ error: "A medicine catalogue sync is already running." });
+  medicineSyncRunning = true;
+  let connection;
+  try {
+    const config = medicineBillingConfig();
+    if (!config.configured) throw new Error("Configure a valid HTTPS Billing URL and sync token on the branch server before syncing.");
+    const response = await fetch(`${config.baseUrl}/api/medical-prescription-queues/medications`, {
+      headers: { Authorization: `Bearer ${config.token}`, Accept: "application/json" },
+      signal: AbortSignal.timeout(30000),
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error(`Billing returned HTTP ${response.status} for the medicine catalogue request.`);
+    const payload = await response.json();
+    if (payload?.success !== true || !Array.isArray(payload?.medications) || payload.medications.length === 0 || payload.medications.length > 25000) {
+      throw new Error("Billing returned an empty or oversized medicine catalogue. The current branch catalogue was kept.");
+    }
+    const medicines = [];
+    const seen = new Set();
+    for (const row of payload.medications) {
+      const externalProductId = Number(row?.external_id);
+      const name = String(row?.name ?? "").trim();
+      const sellingPrice = Number(row?.selling_price);
+      const availableStock = Number(row?.available_stock ?? 0);
+      const text = (key, max) => {
+        const value = row?.[key] == null ? null : String(row[key]).trim();
+        if (value && value.length > max) throw new Error(`Billing medicine ${key} exceeds ${max} characters.`);
+        return value || null;
+      };
+      if (!Number.isSafeInteger(externalProductId) || externalProductId <= 0 || !name || name.length > 191 || !Number.isFinite(sellingPrice) || sellingPrice < 0 || sellingPrice > 99999999.99 || Math.round(sellingPrice * 100) !== sellingPrice * 100 || !Number.isFinite(availableStock) || availableStock < 0 || availableStock > 9999999999.99) {
+        throw new Error("Billing returned an invalid medicine record. The current branch catalogue was kept.");
+      }
+      if (seen.has(externalProductId)) throw new Error("Billing returned duplicate product IDs. The current branch catalogue was kept.");
+      seen.add(externalProductId);
+      medicines.push({ externalProductId, name, sku: text("sku", 191), genericName: text("generic_name", 191), unit: text("unit", 100), category: text("category", 191), sellingPrice: Math.round(sellingPrice * 100) / 100, availableStock: Math.round(availableStock * 100) / 100 });
+    }
+    const syncedAt = new Date();
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    await connection.execute("UPDATE clinic_medicines SET is_active = FALSE, synced_at = ? WHERE branch_id = ? AND is_active = TRUE", [syncedAt, branchId]);
+    for (const medicine of medicines) {
+      await connection.execute(
+        `INSERT INTO clinic_medicines
+         (id, branch_id, external_product_id, sku, name, generic_name, unit, category, selling_price, available_stock, is_active, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?)
+         ON DUPLICATE KEY UPDATE sku = VALUES(sku), name = VALUES(name), generic_name = VALUES(generic_name),
+          unit = VALUES(unit), category = VALUES(category), selling_price = VALUES(selling_price),
+          available_stock = VALUES(available_stock), is_active = TRUE, synced_at = VALUES(synced_at)`,
+        [randomUUID(), branchId, medicine.externalProductId, medicine.sku, medicine.name, medicine.genericName, medicine.unit, medicine.category, medicine.sellingPrice, medicine.availableStock, syncedAt],
+      );
+    }
+    await connection.execute(
+      `INSERT INTO clinic_medicine_sync_state (branch_id, last_synced_at, medication_count, last_status, last_error)
+       VALUES (?, ?, ?, 'success', NULL)
+       ON DUPLICATE KEY UPDATE last_synced_at = VALUES(last_synced_at), medication_count = VALUES(medication_count), last_status = 'success', last_error = NULL`,
+      [branchId, syncedAt, medicines.length],
+    );
+    await connection.commit();
+    return { status: "success", lastSyncedAt: syncedAt.toISOString(), medicationCount: medicines.length, sourceHost: config.sourceHost };
+  } catch (error) {
+    if (connection) await connection.rollback();
+    const message = error instanceof Error ? error.message.slice(0, 500) : "Medicine catalogue sync failed.";
+    try {
+      await pool.execute(
+        `INSERT INTO clinic_medicine_sync_state (branch_id, medication_count, last_status, last_error)
+         VALUES (?, 0, 'failed', ?)
+         ON DUPLICATE KEY UPDATE last_status = 'failed', last_error = VALUES(last_error)`,
+        [branchId, message],
+      );
+    } catch (stateError) { request.log.error({ err: stateError }, "Could not store medicine sync failure state"); }
+    request.log.warn({ err: error }, "Medicine catalogue sync failed");
+    return reply.code(502).send({ error: message });
+  } finally {
+    connection?.release();
+    medicineSyncRunning = false;
+  }
+});
+
 app.get("/api/visits", async () => {
   const [rows] = await pool.execute(
     `SELECT v.id AS visitId, v.patient_id AS patientId, p.mrn, p.first_name AS firstName,
@@ -374,9 +492,21 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
     frequency: String(item?.frequency ?? "").trim(), durationDays: Number(item?.durationDays),
     quantity: Number(item?.quantity), instructions: String(item?.instructions ?? "").trim(),
     servicePrice: item?.servicePrice === null || item?.servicePrice === undefined || item?.servicePrice === "" ? null : Number(item.servicePrice),
+    externalProductId: item?.externalProductId === null || item?.externalProductId === undefined || item?.externalProductId === "" ? null : Number(item.externalProductId),
   }));
-  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500 || item.servicePrice !== null && (!Number.isFinite(item.servicePrice) || item.servicePrice <= 0 || item.servicePrice > 1_000_000 || Math.round(item.servicePrice * 100) !== item.servicePrice * 100))) {
+  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500 || item.externalProductId !== null && (!Number.isSafeInteger(item.externalProductId) || item.externalProductId <= 0) || item.servicePrice !== null && (!Number.isFinite(item.servicePrice) || item.servicePrice <= 0 || item.servicePrice > 1_000_000 || Math.round(item.servicePrice * 100) !== item.servicePrice * 100))) {
     return reply.code(400).send({ error: "Each medicine needs a name, dose, frequency, positive whole-day duration and positive whole-number quantity." });
+  }
+  const linkedProductIds = [...new Set(normalizedItems.map((item) => item.externalProductId).filter((id) => id !== null))];
+  if (linkedProductIds.length) {
+    const placeholders = linkedProductIds.map(() => "?").join(",");
+    const [linkedProducts] = await pool.execute(
+      `SELECT external_product_id AS externalProductId, name FROM clinic_medicines WHERE branch_id = ? AND is_active = TRUE AND external_product_id IN (${placeholders})`,
+      [branchId, ...linkedProductIds],
+    );
+    const activeProducts = new Map(linkedProducts.map((product) => [Number(product.externalProductId), product.name]));
+    if (linkedProductIds.some((id) => !activeProducts.has(id))) return reply.code(409).send({ error: "A selected medicine is no longer active in the Billing catalogue. Refresh the catalogue and choose it again." });
+    for (const item of normalizedItems) if (item.externalProductId !== null) item.medicationName = activeProducts.get(item.externalProductId);
   }
   if (normalizedItems.filter((item) => item.servicePrice !== null).length > 1) return reply.code(400).send({ error: "Only one custom treatment/service charge may be added per prescription." });
   if (normalizedItems.length > 0 && !requiresPos) {
@@ -446,8 +576,8 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
     }
     for (const item of normalizedItems) {
       await connection.execute(
-        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions, service_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null, item.servicePrice],
+        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions, service_price, external_product_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null, item.servicePrice, item.externalProductId],
       );
     }
     await connection.execute(
@@ -489,7 +619,7 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
   const ids = handoffs.map((handoff) => handoff.consultationId);
   const placeholders = ids.map(() => "?").join(",");
   const [items] = await pool.execute(
-    `SELECT consultation_id AS consultationId, medication_name AS medicationName,
+    `SELECT consultation_id AS consultationId, external_product_id AS externalProductId, medication_name AS medicationName,
       dose, frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice
      FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
     ids,
@@ -497,7 +627,7 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
   const byConsultation = new Map();
   for (const item of items) {
     const collection = byConsultation.get(item.consultationId) ?? [];
-    collection.push({ medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
+    collection.push({ externalProductId: item.externalProductId, medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
     byConsultation.set(item.consultationId, collection);
   }
   return handoffs.map((handoff) => ({ ...handoff, prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
@@ -621,7 +751,7 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
   if (consultationIds.length) {
     const placeholders = consultationIds.map(() => "?").join(",");
     const [items] = await pool.execute(
-      `SELECT consultation_id AS consultationId, medication_name AS medicationName, dose,
+      `SELECT consultation_id AS consultationId, external_product_id AS externalProductId, medication_name AS medicationName, dose,
         frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice
        FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
       consultationIds,

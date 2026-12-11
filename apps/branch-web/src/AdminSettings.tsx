@@ -3,15 +3,18 @@ import { useEffect, useState, type FormEvent } from 'react'
 type Role = 'receptionist' | 'doctor' | 'admin'
 type StaffUser = { id: string; email: string; fullName: string; role: Role; active: boolean }
 type BranchSettings = { branchId: string; branchName: string; timezone: string }
+type MedicineSyncStatus = { configured: boolean; sourceHost: string | null; lastSyncedAt: string | null; medicationCount: number; lastStatus: 'success' | 'failed' | null; lastError: string | null }
 
 const roles: Role[] = ['receptionist', 'doctor', 'admin']
 
 export default function AdminSettings({ api, token, onBranchUpdate }: { api: string; token: string; onBranchUpdate: (settings: BranchSettings) => void }) {
   const [users, setUsers] = useState<StaffUser[]>([])
   const [branch, setBranch] = useState<BranchSettings>({ branchId: '', branchName: '', timezone: 'Asia/Colombo' })
-  const [tab, setTab] = useState<'Staff' | 'Location'>('Staff')
+  const [tab, setTab] = useState<'Staff' | 'Location' | 'Medicines'>('Staff')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [medicineSync, setMedicineSync] = useState<MedicineSyncStatus | null>(null)
   const [notice, setNotice] = useState('')
 
   async function load() {
@@ -30,7 +33,28 @@ export default function AdminSettings({ api, token, onBranchUpdate }: { api: str
     } finally { setLoading(false) }
   }
 
-  useEffect(() => { void load() }, [api, token])
+  async function loadMedicineSync() {
+    try {
+      const response = await fetch(`${api}/api/settings/medicine-sync`, { headers: { Authorization: `Bearer ${token}` } })
+      if (response.ok) setMedicineSync(await response.json())
+    } catch { /* The rest of branch settings can still be used while catalogue status is unavailable. */ }
+  }
+
+  useEffect(() => { void load(); void loadMedicineSync() }, [api, token])
+
+  async function syncMedicines() {
+    setSyncing(true); setNotice('')
+    try {
+      const response = await fetch(`${api}/api/settings/medicine-sync`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error ?? 'Medicine catalogue sync failed.')
+      setNotice(`${result.medicationCount} medicines are available from Billing.`)
+      await loadMedicineSync()
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Medicine catalogue sync failed.')
+      await loadMedicineSync()
+    } finally { setSyncing(false) }
+  }
 
   async function addStaff(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setSaving(true); setNotice('')
@@ -78,15 +102,15 @@ export default function AdminSettings({ api, token, onBranchUpdate }: { api: str
   }
 
   return <section className="panel settings-panel">
-    <div className="settings-tabs"><button className={tab === 'Staff' ? 'selected' : ''} onClick={() => setTab('Staff')}>Staff accounts</button><button className={tab === 'Location' ? 'selected' : ''} onClick={() => setTab('Location')}>Branch location</button></div>
+    <div className="settings-tabs"><button className={tab === 'Staff' ? 'selected' : ''} onClick={() => setTab('Staff')}>Staff accounts</button><button className={tab === 'Location' ? 'selected' : ''} onClick={() => setTab('Location')}>Branch location</button><button className={tab === 'Medicines' ? 'selected' : ''} onClick={() => setTab('Medicines')}>Medicine sync</button></div>
     {notice && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
     {loading ? <div className="settings-loading">Loading settings…</div> : tab === 'Staff' ? <>
       <div className="settings-intro"><div><h2>Staff accounts</h2><p>Manage who can sign in to this branch and the actions each role can perform.</p></div><span>{users.length} accounts</span></div>
       <div className="table-wrap"><table className="settings-table"><thead><tr><th>STAFF MEMBER</th><th>ROLE</th><th>ACCESS</th></tr></thead><tbody>{users.map(user => <tr key={user.id}><td><strong>{user.fullName}</strong><small>{user.email}</small></td><td><select value={user.role} onChange={e => void updateStaff(user, { role: e.target.value as Role })}>{roles.map(role => <option key={role} value={role}>{role}</option>)}</select></td><td><button className={`account-toggle ${user.active ? 'enabled' : ''}`} onClick={() => void updateStaff(user, { active: !user.active })}>{user.active ? 'Active' : 'Disabled'}</button></td></tr>)}</tbody></table>{users.length === 0 && <div className="empty">No staff accounts yet.</div>}</div>
       <form className="add-staff-form" onSubmit={addStaff}><div className="settings-subhead"><h3>Add staff account</h3><p>Passwords must be at least 12 characters.</p></div><div className="settings-form-grid"><label>Full name<input name="fullName" required maxLength={160} /></label><label>Email<input name="email" type="email" required maxLength={254} /></label><label>Role<select name="role" defaultValue="receptionist">{roles.map(role => <option key={role}>{role}</option>)}</select></label><label>Temporary password<input name="password" type="password" minLength={12} maxLength={200} required autoComplete="new-password" /></label></div><div className="settings-actions"><button type="submit" className="primary" disabled={saving}>{saving ? 'Creating…' : 'Create account'}</button></div></form>
-    </> : <>
+    </> : tab === 'Location' ? <>
       <div className="settings-intro"><div><h2>Branch location</h2><p>This local server represents one branch location.</p></div></div>
       <form className="branch-settings-form" onSubmit={saveBranch}><label>Branch name<input name="branchName" value={branch.branchName} onChange={e => setBranch({ ...branch, branchName: e.target.value })} required maxLength={160} /></label><label>Time zone<select name="timezone" value={branch.timezone} onChange={e => setBranch({ ...branch, timezone: e.target.value })}><option value="Asia/Colombo">Asia/Colombo</option><option value="UTC">UTC</option><option value="Asia/Kolkata">Asia/Kolkata</option><option value="Asia/Dubai">Asia/Dubai</option><option value="Europe/London">Europe/London</option><option value="America/New_York">America/New_York</option></select></label><div className="branch-id">Branch ID <code>{branch.branchId}</code></div><div className="settings-actions"><button type="submit" className="primary" disabled={saving}>{saving ? 'Saving…' : 'Save location'}</button></div></form>
-    </>}
+    </> : <div className="medicine-sync-settings"><div className="settings-intro"><div><h2>Medicine catalogue sync</h2><p>Billing is the source of truth for medicine names, prices, and branch stock. Sync imports an active local snapshot for doctor lookup.</p></div></div><div className="medicine-sync-grid"><div className="medicine-sync-card"><span>SYNC STATUS</span><strong className={medicineSync?.lastStatus === 'success' ? 'sync-ok' : medicineSync?.lastStatus === 'failed' ? 'sync-failed' : ''}>{medicineSync?.lastStatus ?? 'Not synced'}</strong><small>{medicineSync?.lastSyncedAt ? new Date(medicineSync.lastSyncedAt).toLocaleString('en-LK') : 'No successful sync yet'}</small></div><div className="medicine-sync-card"><span>LOCAL MEDICINES</span><strong>{medicineSync?.medicationCount ?? 0}</strong><small>Active products in this branch catalogue</small></div><div className="medicine-sync-card"><span>BILLING SOURCE</span><strong>{medicineSync?.configured ? 'Connected' : 'Not configured'}</strong><small>{medicineSync?.sourceHost ?? 'Set connection on the branch server'}</small></div></div>{medicineSync?.lastError && <div className="medicine-sync-error">Latest sync error: {medicineSync.lastError}</div>}<div className="settings-actions"><button type="button" className="primary" onClick={() => void syncMedicines()} disabled={syncing || !medicineSync?.configured}>{syncing ? 'Syncing medicines…' : 'Sync medicines now'}</button></div><p className="medicine-sync-footnote">The branch catalogue remains available offline between syncs. Failed or empty feeds leave the last successful catalogue in place.</p></div>}
   </section>
 }

@@ -14,6 +14,13 @@
 | Save consultation | Doctor; `CONSULTATIONS_VIEW`; acting location | Visit must be in branch and `WAITING_DOCTOR` for create. Optional history/exam/diagnosis/plan, vital update, prescription, follow-up and documents. Each structured prescription item needs frequency; medicine ID must resolve to active medicine; at most one custom dressing charge. | Patient history, Vital if supplied, Consultation, Prescription/items and documents; local Billing handoff event and clinical outbox capture. | Current code also marks visit `COMPLETED` immediately, before POS confirms. This is a defect against target workflow. |
 | Complete financial handoff | POS cashier and Clinic callback | Handoff has visit/patient/branch identity plus item/charge data; POS final sale must be confirmed. | POS owns sale/payment/stock; Clinic records linked outcome and then closes billable visit. | Target rule; existing callback does not persist POS transaction ID and lacks a proven durable retry. |
 
+## ClinicOS implementation: medicine catalogue sync
+
+| Action | Actor / permission | Input and validation | Saved effect | Failure and offline behavior |
+| --- | --- | --- | --- | --- |
+| Sync medicine catalogue | Branch admin; Clinic-to-Billing sync token | Billing must return a successful, nonempty list of sellable products with unique positive product IDs, valid names, prices and stock. Reject malformed/empty feeds without changing the branch snapshot. | Upsert branch-local medicine name, generic, SKU, unit, category, selling price and available stock. Mark products absent from a successful snapshot inactive. Preserve last successful sync time, item count and failure reason. | Billing `GET /api/medical-prescription-queues/medications`; admin triggers pull in Settings. The local snapshot remains available offline. |
+| Select prescription medicine | Doctor; `CONSULTATIONS_VIEW`; active local catalogue | Free text remains available for a custom item. A selected Billing product ID must still exist and be active at save time; stale IDs are rejected. | Prescription line stores both the display name and Billing product ID; POS handoff receives the product ID to match the catalogue item. | Doctor search reads the branch-local snapshot, so prescribing remains available during WAN outages between syncs. |
+
 ## Registration rules — current code
 
 | Field or decision | Rule found | Evidence |
