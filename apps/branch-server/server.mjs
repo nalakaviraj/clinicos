@@ -228,8 +228,13 @@ app.get("/api/visits", async () => {
     `SELECT v.id AS visitId, v.patient_id AS patientId, p.mrn, p.first_name AS firstName,
       p.last_name AS lastName, p.phone, p.assigned_doctor AS doctor, v.chart_number AS chartNumber,
       v.queue_token AS queueToken, v.doctor_token AS doctorToken, v.status,
-      v.visit_date AS visitDate, v.created_at AS createdAt
+      v.visit_date AS visitDate, v.created_at AS createdAt,
+      vt.height_cm AS heightCm, vt.weight_kg AS weightKg, vt.bp_systolic AS bpSystolic,
+      vt.bp_diastolic AS bpDiastolic, vt.pulse, vt.temperature_c AS temperatureC,
+      vt.spo2, vt.respiratory_rate AS respiratoryRate, vt.blood_sugar AS bloodSugar,
+      vt.notes AS vitalNotes
      FROM clinic_visits v JOIN clinic_patients p ON p.id = v.patient_id
+     LEFT JOIN clinic_vitals vt ON vt.visit_id = v.id AND vt.branch_id = v.branch_id
      WHERE v.branch_id = ? AND p.branch_id = ? ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 200`,
     [branchId, branchId],
   );
@@ -310,9 +315,54 @@ app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionis
 
 app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("doctor", "admin")] }, async (request, reply) => {
   const body = request.body ?? {};
-  const text = (key, max) => String(body[key] ?? "").trim().slice(0, max) || null;
+  const text = (key) => String(body[key] ?? "").trim() || null;
+  const clinicalFields = {
+    visitReason: text("visitReason"), pastConditions: text("pastConditions"), currentMedications: text("currentMedications"),
+    previousHospitalizations: text("previousHospitalizations"), allergies: text("allergies"), history: text("history"),
+    examination: text("examination"), diagnosis: text("diagnosis"), treatmentPlan: text("treatmentPlan"),
+    prescriptionNotes: text("prescriptionNotes"), vitalNotes: String(body.vitalNotes ?? "").trim() || null,
+  };
+  const fieldLimits = { visitReason: 2000, pastConditions: 5000, currentMedications: 5000, previousHospitalizations: 5000, allergies: 5000, history: 5000, examination: 5000, diagnosis: 500, treatmentPlan: 5000, prescriptionNotes: 5000, vitalNotes: 5000 };
+  const tooLongField = Object.entries(clinicalFields).find(([key, value]) => value && value.length > fieldLimits[key]);
+  if (tooLongField) return reply.code(400).send({ error: `${tooLongField[0]} exceeds the allowed length of ${fieldLimits[tooLongField[0]]} characters.` });
   const followUpDate = body.followUpDate ? String(body.followUpDate) : null;
   const requiresPos = body.requiresPosConfirmation !== false && body.requiresPosConfirmation !== "false";
+  const isFreeConsultation = body.isFreeConsultation === true || body.isFreeConsultation === "true";
+  if (!isFreeConsultation && !requiresPos) return reply.code(400).send({ error: "A charged consultation must be sent to POS for billing confirmation." });
+  const medicalForWork = body.medicalForWork && typeof body.medicalForWork === "object" ? body.medicalForWork : null;
+  const referral = body.referral && typeof body.referral === "object" ? body.referral : null;
+  const normalizeDocument = (document, keys) => {
+    if (!document) return null;
+    const result = { issued: document.issued === true || document.issued === "true" };
+    for (const [key, max] of Object.entries(keys)) {
+      const value = String(document[key] ?? "").trim();
+      if (value.length > max) return { error: `${key} exceeds the allowed length of ${max} characters.` };
+      result[key] = value || null;
+    }
+    return result;
+  };
+  const workDocument = normalizeDocument(medicalForWork, { notes: 5000, validFrom: 10, validTo: 10, recipient: 240, workplace: 240, patientPost: 160, personalAddress: 500, restDays: 5 });
+  const referralDocument = normalizeDocument(referral, { referredTo: 240, notes: 5000 });
+  if (workDocument?.error || referralDocument?.error) return reply.code(400).send({ error: workDocument?.error ?? referralDocument?.error });
+  const restDays = workDocument?.restDays ? Number(workDocument.restDays) : null;
+  if (restDays !== null && (!Number.isInteger(restDays) || restDays < 0 || restDays > 365)) return reply.code(400).send({ error: "Medical certificate rest days must be a whole number from 0 to 365." });
+  if ((workDocument?.validFrom && !isCalendarDate(workDocument.validFrom)) || (workDocument?.validTo && !isCalendarDate(workDocument.validTo)) || (workDocument?.validFrom && workDocument?.validTo && workDocument.validTo < workDocument.validFrom)) {
+    return reply.code(400).send({ error: "Medical certificate dates must be valid and the end date cannot be before the start date." });
+  }
+  if (workDocument) workDocument.restDays = restDays;
+  const rawVitals = body.vitals && typeof body.vitals === "object" ? body.vitals : {};
+  const parseVital = (key) => rawVitals[key] === null || rawVitals[key] === undefined || rawVitals[key] === "" ? null : Number(rawVitals[key]);
+  const vitalValues = {
+    heightCm: parseVital("heightCm"), weightKg: parseVital("weightKg"), bpSystolic: parseVital("bpSystolic"),
+    bpDiastolic: parseVital("bpDiastolic"), pulse: parseVital("pulse"), temperatureF: parseVital("temperatureF"),
+    spo2: parseVital("spo2"), respiratoryRate: parseVital("respiratoryRate"), bloodSugar: parseVital("bloodSugar"),
+  };
+  const hasVitals = Object.values(vitalValues).some((value) => value !== null) || Boolean(clinicalFields.vitalNotes);
+  const requiredVitalNumbers = ["heightCm", "weightKg", "bpSystolic", "bpDiastolic", "pulse", "temperatureF", "spo2"];
+  const vitalIntegers = ["bpSystolic", "bpDiastolic", "pulse", "spo2"];
+  if (hasVitals && (requiredVitalNumbers.some((key) => !Number.isFinite(vitalValues[key]) || vitalValues[key] <= 0) || vitalIntegers.some((key) => !Number.isInteger(vitalValues[key])) || vitalValues.spo2 > 100 || (vitalValues.respiratoryRate !== null && (!Number.isInteger(vitalValues.respiratoryRate) || vitalValues.respiratoryRate <= 0)) || (vitalValues.bloodSugar !== null && (!Number.isFinite(vitalValues.bloodSugar) || vitalValues.bloodSugar <= 0)))) {
+    return reply.code(400).send({ error: "When updating vitals, enter positive height, weight, temperature, blood pressure, pulse and SpO2 values; optional readings must also be positive." });
+  }
   let items = body.prescriptionItems;
   if (typeof items === "string") {
     try { items = JSON.parse(items); } catch { return reply.code(400).send({ error: "Prescription items are invalid." }); }
@@ -323,14 +373,16 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
     medicationName: String(item?.medicationName ?? "").trim(), dose: String(item?.dose ?? "").trim(),
     frequency: String(item?.frequency ?? "").trim(), durationDays: Number(item?.durationDays),
     quantity: Number(item?.quantity), instructions: String(item?.instructions ?? "").trim(),
+    servicePrice: item?.servicePrice === null || item?.servicePrice === undefined || item?.servicePrice === "" ? null : Number(item.servicePrice),
   }));
-  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500)) {
+  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500 || item.servicePrice !== null && (!Number.isFinite(item.servicePrice) || item.servicePrice <= 0 || item.servicePrice > 1_000_000 || Math.round(item.servicePrice * 100) !== item.servicePrice * 100))) {
     return reply.code(400).send({ error: "Each medicine needs a name, dose, frequency, positive whole-day duration and positive whole-number quantity." });
   }
+  if (normalizedItems.filter((item) => item.servicePrice !== null).length > 1) return reply.code(400).send({ error: "Only one custom treatment/service charge may be added per prescription." });
   if (normalizedItems.length > 0 && !requiresPos) {
     return reply.code(400).send({ error: "A visit with prescribed medicines must be sent to POS for billing confirmation." });
   }
-  if (followUpDate && (!/^\d{4}-\d{2}-\d{2}$/.test(followUpDate) || Number.isNaN(Date.parse(`${followUpDate}T00:00:00Z`)) || new Date(`${followUpDate}T00:00:00Z`).toISOString().slice(0, 10) !== followUpDate)) {
+  if (followUpDate && !isCalendarDate(followUpDate)) {
     return reply.code(400).send({ error: "Follow-up date must be a valid calendar date." });
   }
 
@@ -362,21 +414,47 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
     const completedAt = requiresPos ? null : new Date().toISOString();
     const nextVersion = Number(visit.version) + 1;
     await connection.execute(
-      `INSERT INTO clinic_consultations (id, visit_id, branch_id, history, examination, diagnosis, treatment_plan, follow_up_date, prescription_notes, requires_pos_confirmation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [consultationId, visitId, branchId, text("history", 5000), text("examination", 5000), text("diagnosis", 500), text("treatmentPlan", 5000), followUpDate, text("prescriptionNotes", 5000), requiresPos],
+      `INSERT INTO clinic_consultations
+       (id, visit_id, branch_id, visit_reason, past_conditions, current_medications, previous_hospitalizations, allergies,
+        history, examination, diagnosis, treatment_plan, follow_up_date, prescription_notes, vital_notes,
+        is_free_consultation, requires_pos_confirmation, medical_for_work, referral)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [consultationId, visitId, branchId, clinicalFields.visitReason, clinicalFields.pastConditions, clinicalFields.currentMedications,
+        clinicalFields.previousHospitalizations, clinicalFields.allergies, clinicalFields.history, clinicalFields.examination,
+        clinicalFields.diagnosis, clinicalFields.treatmentPlan, followUpDate, clinicalFields.prescriptionNotes,
+        clinicalFields.vitalNotes, isFreeConsultation, requiresPos,
+        workDocument ? JSON.stringify(workDocument) : null, referralDocument ? JSON.stringify(referralDocument) : null],
     );
+    if (hasVitals) {
+      const temperatureC = (vitalValues.temperatureF - 32) * 5 / 9;
+      const [existingVitals] = await connection.execute("SELECT id FROM clinic_vitals WHERE visit_id = ? AND branch_id = ? FOR UPDATE", [visitId, branchId]);
+      const measurements = [vitalValues.heightCm, vitalValues.weightKg, vitalValues.bpSystolic, vitalValues.bpDiastolic,
+        vitalValues.pulse, temperatureC.toFixed(1), vitalValues.spo2, vitalValues.respiratoryRate, vitalValues.bloodSugar, clinicalFields.vitalNotes];
+      if (existingVitals[0]) {
+        await connection.execute(
+          `UPDATE clinic_vitals SET height_cm = ?, weight_kg = ?, bp_systolic = ?, bp_diastolic = ?, pulse = ?, temperature_c = ?,
+           spo2 = ?, respiratory_rate = ?, blood_sugar = ?, notes = ? WHERE id = ? AND branch_id = ?`,
+          [...measurements, existingVitals[0].id, branchId],
+        );
+      } else {
+        await connection.execute(
+          `INSERT INTO clinic_vitals (id, visit_id, branch_id, height_cm, weight_kg, bp_systolic, bp_diastolic, pulse, temperature_c, spo2, respiratory_rate, blood_sugar, notes)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [randomUUID(), visitId, branchId, ...measurements],
+        );
+      }
+    }
     for (const item of normalizedItems) {
       await connection.execute(
-        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null],
+        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions, service_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null, item.servicePrice],
       );
     }
     await connection.execute(
       "UPDATE clinic_visits SET status = ?, completed_at = ?, version = ? WHERE id = ? AND branch_id = ?",
       [status, completedAt, nextVersion, visitId, branchId],
     );
-    const event = { visitId, branchId, version: nextVersion, consultationId, status, requiresPosConfirmation: requiresPos, consultation: body };
+    const event = { visitId, branchId, version: nextVersion, consultationId, status, requiresPosConfirmation: requiresPos, isFreeConsultation, consultation: { ...clinicalFields, followUpDate, prescriptionItems: normalizedItems, medicalForWork: workDocument, referral: referralDocument }, vitalsUpdated: hasVitals };
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.consultation-saved', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
@@ -398,6 +476,7 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
     `SELECT v.id AS visitId, v.branch_id AS branchId, v.chart_number AS chartNumber,
       p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
       p.assigned_doctor AS doctor, c.id AS consultationId, c.diagnosis,
+      c.visit_reason AS visitReason, c.is_free_consultation AS isFreeConsultation,
       c.prescription_notes AS prescriptionNotes, c.created_at AS handedOffAt
      FROM clinic_visits v
      JOIN clinic_patients p ON p.id = v.patient_id AND p.branch_id = v.branch_id
@@ -411,14 +490,14 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
   const placeholders = ids.map(() => "?").join(",");
   const [items] = await pool.execute(
     `SELECT consultation_id AS consultationId, medication_name AS medicationName,
-      dose, frequency, duration_days AS durationDays, quantity, instructions
+      dose, frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice
      FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
     ids,
   );
   const byConsultation = new Map();
   for (const item of items) {
     const collection = byConsultation.get(item.consultationId) ?? [];
-    collection.push({ medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions });
+    collection.push({ medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
     byConsultation.set(item.consultationId, collection);
   }
   return handoffs.map((handoff) => ({ ...handoff, prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
@@ -525,10 +604,12 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
       v.status, v.visit_date AS visitDate, v.created_at AS createdAt, v.completed_at AS completedAt,
       vt.height_cm AS heightCm, vt.weight_kg AS weightKg, vt.bp_systolic AS bpSystolic,
       vt.bp_diastolic AS bpDiastolic, vt.pulse, vt.temperature_c AS temperatureC,
-      vt.spo2, vt.respiratory_rate AS respiratoryRate, vt.blood_sugar AS bloodSugar,
-      c.id AS consultationId, c.history, c.examination, c.diagnosis,
-      c.treatment_plan AS treatmentPlan, c.follow_up_date AS followUpDate,
-      c.prescription_notes AS prescriptionNotes
+      vt.spo2, vt.respiratory_rate AS respiratoryRate, vt.blood_sugar AS bloodSugar, vt.notes AS vitalNotes,
+      c.id AS consultationId, c.visit_reason AS visitReason, c.past_conditions AS pastConditions,
+      c.current_medications AS currentMedications, c.previous_hospitalizations AS previousHospitalizations,
+      c.allergies, c.history, c.examination, c.diagnosis, c.treatment_plan AS treatmentPlan,
+      c.follow_up_date AS followUpDate, c.prescription_notes AS prescriptionNotes,
+      c.is_free_consultation AS isFreeConsultation, c.medical_for_work AS medicalForWork, c.referral
      FROM clinic_visits v
      LEFT JOIN clinic_vitals vt ON vt.visit_id = v.id AND vt.branch_id = v.branch_id
      LEFT JOIN clinic_consultations c ON c.visit_id = v.id AND c.branch_id = v.branch_id
@@ -541,7 +622,7 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
     const placeholders = consultationIds.map(() => "?").join(",");
     const [items] = await pool.execute(
       `SELECT consultation_id AS consultationId, medication_name AS medicationName, dose,
-        frequency, duration_days AS durationDays, quantity, instructions
+        frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice
        FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
       consultationIds,
     );
