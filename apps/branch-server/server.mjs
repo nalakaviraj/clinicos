@@ -984,8 +984,11 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
 });
 
 app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
-  const visitDate = String(request.body?.visitDate ?? todayInTimezone(await getBranchTimezone())).trim();
-  if (!isCalendarDate(visitDate) || visitDate > todayInTimezone(await getBranchTimezone())) {
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  const visitDate = String(request.body?.visitDate ?? today).trim();
+  const skipVitals = request.body?.skipVitals === true;
+  if (!isCalendarDate(visitDate) || visitDate > today) {
     return reply.code(400).send({ error: "Visit date must be a valid branch-local date that is not in the future." });
   }
   const connection = await pool.getConnection();
@@ -993,6 +996,8 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("recep
   const chartSuffix = randomUUID().split("-")[0].toUpperCase();
   const chartNumber = `CH-${chartSuffix}`;
   const queueToken = `V-${chartSuffix.slice(0, 6)}`;
+  const doctorToken = skipVitals ? `D-${randomUUID().split("-")[0].slice(0, 6).toUpperCase()}` : null;
+  const status = skipVitals ? "WAITING_DOCTOR" : "WAITING_VITALS";
   const eventId = randomUUID();
   try {
     await connection.beginTransaction();
@@ -1018,11 +1023,11 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("recep
       return reply.code(409).send({ error: `This patient already has an active visit (${activeVisits[0].chartNumber}, ${activeVisits[0].status.replaceAll('_', ' ').toLowerCase()}).` });
     }
     await connection.execute(
-      `INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, visit_date, version)
-       VALUES (?, ?, ?, 'WAITING_VITALS', ?, ?, ?, 1)`,
-      [visitId, branchId, patient.id, chartNumber, queueToken, visitDate],
+      `INSERT INTO clinic_visits (id, branch_id, patient_id, status, chart_number, queue_token, doctor_token, visit_date, version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+      [visitId, branchId, patient.id, status, chartNumber, queueToken, doctorToken, visitDate],
     );
-    const visit = { id: visitId, patientId: patient.id, branchId, chartNumber, queueToken, visitDate, status: "WAITING_VITALS" };
+    const visit = { id: visitId, patientId: patient.id, branchId, chartNumber, queueToken, doctorToken, visitDate, status };
     const eventPayload = { type: "clinic.visit-opened", branchId, patient, visit };
     await connection.execute(
       `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)

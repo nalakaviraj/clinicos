@@ -103,12 +103,13 @@ async function projectEvent(connection, event) {
     }
     await connection.execute(
       `INSERT INTO remote_clinic_visits
-       (branch_id, visit_id, patient_id, chart_number, visit_date, status, queue_token, version, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       (branch_id, visit_id, patient_id, chart_number, visit_date, status, queue_token, doctor_token, version, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON DUPLICATE KEY UPDATE status = IF(version < VALUES(version), VALUES(status), status),
          queue_token = IF(version < VALUES(version), VALUES(queue_token), queue_token),
+         doctor_token = IF(version < VALUES(version), VALUES(doctor_token), doctor_token),
          version = GREATEST(version, VALUES(version))`,
-      [branchId, visit.id, visit.patientId, visit.chartNumber, visit.visitDate, text(visit.status, 40), text(visit.queueToken, 40) || null, aggregateVersion, event.occurredAt],
+      [branchId, visit.id, visit.patientId, visit.chartNumber, visit.visitDate, text(visit.status, 40), text(visit.queueToken, 40) || null, text(visit.doctorToken, 40) || null, aggregateVersion, event.occurredAt],
     );
     return { status: "APPLIED", error: null };
   }
