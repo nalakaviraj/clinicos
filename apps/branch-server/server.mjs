@@ -6,9 +6,11 @@ import { promisify } from "node:util";
 
 const branchId = process.env.CLINICOS_BRANCH_ID;
 const mysqlUrl = process.env.CLINICOS_MYSQL_URL;
+const posCallbackToken = String(process.env.CLINICOS_POS_CALLBACK_TOKEN ?? "").trim();
 if (!branchId || !mysqlUrl) {
   throw new Error("Set CLINICOS_BRANCH_ID and CLINICOS_MYSQL_URL for the development branch server.");
 }
+if (posCallbackToken && posCallbackToken.length < 32) throw new Error("CLINICOS_POS_CALLBACK_TOKEN must be at least 32 characters when configured.");
 
 const pool = mysql.createPool(mysqlUrl);
 const app = Fastify({ logger: true, bodyLimit: 32 * 1024 });
@@ -82,6 +84,17 @@ await provisionInitialAdmin();
 app.addHook("preHandler", async (request, reply) => {
   const path = request.url.split("?")[0];
   if (!path.startsWith("/api/") || path === "/api/health" || path === "/api/auth/login") return;
+  if (request.method === "POST" && /^\/api\/visits\/[^/]+\/pos-sale$/.test(path) && posCallbackToken) {
+    const serviceMatch = /^Bearer\s+(\S{32,200})$/.exec(String(request.headers.authorization ?? ""));
+    if (serviceMatch) {
+      const expectedHash = Buffer.from(digestToken(posCallbackToken), "hex");
+      const providedHash = Buffer.from(digestToken(serviceMatch[1]), "hex");
+      if (timingSafeEqual(expectedHash, providedHash)) {
+        request.posCallback = true;
+        return;
+      }
+    }
+  }
   const match = /^Bearer\s+([A-Za-z0-9_-]{40,100})$/.exec(String(request.headers.authorization ?? ""));
   if (!match) return reply.code(401).send({ error: "Sign in to continue." });
   const tokenHash = digestToken(match[1]);
@@ -98,6 +111,11 @@ app.addHook("preHandler", async (request, reply) => {
 
 const requireRoles = (...roles) => async (request, reply) => {
   if (!roles.includes(request.auth?.role)) return reply.code(403).send({ error: "You do not have permission to do this." });
+};
+
+const requirePosOrStaff = async (request, reply) => {
+  if (request.posCallback || ["receptionist", "admin"].includes(request.auth?.role)) return;
+  return reply.code(403).send({ error: "A POS callback token or authorized branch staff account is required." });
 };
 
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
@@ -634,8 +652,8 @@ app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin"
 });
 
 // The POS service posts its committed sale ID here. Retries are safe for the same sale.
-app.post("/api/visits/:visitId/pos-sale", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
-  const saleId = String(request.body?.saleId ?? "").trim();
+app.post("/api/visits/:visitId/pos-sale", { preHandler: [requirePosOrStaff] }, async (request, reply) => {
+  const saleId = String(request.body?.saleId ?? request.body?.transactionId ?? "").trim();
   if (!saleId || saleId.length > 100) return reply.code(400).send({ error: "A POS sale ID of 1–100 characters is required." });
   const visitId = String(request.params.visitId);
   const connection = await pool.getConnection();
@@ -664,7 +682,7 @@ app.post("/api/visits/:visitId/pos-sale", { preHandler: [requireRoles("reception
       "UPDATE clinic_visits SET status = 'COMPLETED', pos_sale_id = ?, completed_at = ?, version = ? WHERE id = ? AND branch_id = ?",
       [saleId, completedAt, nextVersion, visitId, branchId],
     );
-    const event = { visitId, branchId, version: nextVersion, saleId, status: "COMPLETED", completedAt };
+    const event = { visitId, branchId, version: nextVersion, saleId, status: "COMPLETED", completedAt, confirmedBy: request.posCallback ? "pos-service" : request.auth.id };
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.pos-sale-confirmed', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],

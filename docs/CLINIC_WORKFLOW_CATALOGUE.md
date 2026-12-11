@@ -21,6 +21,13 @@
 | Sync medicine catalogue | Branch admin; Clinic-to-Billing sync token | Billing must return a successful, nonempty list of sellable products with unique positive product IDs, valid names, prices and stock. Reject malformed/empty feeds without changing the branch snapshot. | Upsert branch-local medicine name, generic, SKU, unit, category, selling price and available stock. Mark products absent from a successful snapshot inactive. Preserve last successful sync time, item count and failure reason. | Billing `GET /api/medical-prescription-queues/medications`; admin triggers pull in Settings. The local snapshot remains available offline. |
 | Select prescription medicine | Doctor; `CONSULTATIONS_VIEW`; active local catalogue | Free text remains available for a custom item. A selected Billing product ID must still exist and be active at save time; stale IDs are rejected. | Prescription line stores both the display name and Billing product ID; POS handoff receives the product ID to match the catalogue item. | Doctor search reads the branch-local snapshot, so prescribing remains available during WAN outages between syncs. |
 
+## ClinicOS implementation: POS confirmation
+
+| Action | Actor / permission | Input and validation | Saved effect | Retry and failure behavior |
+| --- | --- | --- | --- | --- |
+| Read POS handoffs | Branch receptionist/admin session | Only visits in the branch with `AWAITING_POS`; response includes patient, consultation and prescription lines. | Read only; POS owns sale, payment and stock changes. | Repeating the read is safe. |
+| Confirm POS sale | POS service with `CLINICOS_POS_CALLBACK_TOKEN`, or authorized receptionist/admin session | Visit must still be awaiting POS; sale/transaction ID required. Callback bearer token is a server secret of at least 32 characters and is accepted only on the POS sale endpoint. | Store the unique branch sale ID, set visit `COMPLETED`, increment version, and append `clinic.pos-sale-confirmed` to the outbox in one transaction. | Same visit and sale ID returns the already completed result. A conflicting sale ID or visit state is rejected. If the response is lost, retry with the same ID. |
+
 ## Registration rules — current code
 
 | Field or decision | Rule found | Evidence |
