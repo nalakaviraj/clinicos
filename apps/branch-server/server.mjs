@@ -18,6 +18,7 @@ const scryptAsync = promisify(scrypt);
 const sessionHours = 8;
 const loginAttempts = new Map();
 let medicineSyncRunning = false;
+let remoteSyncRunning = false;
 await app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/127\.0\.0\.1:\d+$/.test(origin)),
 });
@@ -59,6 +60,108 @@ function todayInTimezone(timezone) {
 
 function isCalendarDate(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`)) && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value;
+}
+
+function remoteSyncConfig() {
+  const baseUrl = String(process.env.CLINICOS_REMOTE_SYNC_URL ?? "").trim().replace(/\/+$/, "");
+  const token = String(process.env.CLINICOS_REMOTE_SYNC_TOKEN ?? "").trim();
+  if (!baseUrl || token.length < 32) return { configured: false, url: null, token: null, remoteHost: null };
+  try {
+    const parsed = new URL(baseUrl);
+    const localHttp = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
+    if ((parsed.protocol !== "https:" && !localHttp) || parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.username || parsed.password) return { configured: false, url: null, token: null, remoteHost: null };
+    return { configured: true, url: `${baseUrl}/api/branch-sync/events`, token, remoteHost: parsed.host };
+  } catch {
+    return { configured: false, url: null, token: null, remoteHost: null };
+  }
+}
+
+async function dispatchOutboxBatch() {
+  const config = remoteSyncConfig();
+  if (!config.configured || remoteSyncRunning) return;
+  remoteSyncRunning = true;
+  try {
+  const connection = await pool.getConnection();
+  let events = [];
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      `SELECT queued.event_id AS eventId, queued.branch_id AS branchId, queued.aggregate_type AS aggregateType,
+        queued.aggregate_id AS aggregateId, queued.aggregate_version AS aggregateVersion,
+        queued.event_type AS eventType, queued.payload, queued.created_at AS createdAt,
+        queued.attempt_count AS attemptCount
+       FROM clinic_outbox queued
+       WHERE queued.branch_id = ?
+         AND ((queued.delivery_status = 'PENDING' AND (queued.next_attempt_at IS NULL OR queued.next_attempt_at <= CURRENT_TIMESTAMP(3)))
+           OR (queued.delivery_status = 'IN_FLIGHT' AND queued.locked_until <= CURRENT_TIMESTAMP(3)))
+         AND NOT EXISTS (
+           SELECT 1 FROM clinic_outbox prior
+           WHERE prior.branch_id = queued.branch_id AND prior.aggregate_type = queued.aggregate_type
+             AND prior.aggregate_id = queued.aggregate_id AND prior.aggregate_version < queued.aggregate_version
+             AND prior.delivery_status <> 'DELIVERED'
+         )
+       ORDER BY queued.created_at, queued.event_id LIMIT 3 FOR UPDATE SKIP LOCKED`,
+      [branchId],
+    );
+    events = rows.map((row) => ({ ...row, attemptCount: Number(row.attemptCount) + 1 }));
+    for (const event of events) {
+      await connection.execute(
+        "UPDATE clinic_outbox SET delivery_status = 'IN_FLIGHT', attempt_count = attempt_count + 1, locked_until = ?, last_error = NULL WHERE event_id = ? AND branch_id = ?",
+        [new Date(Date.now() + 90_000), event.eventId, branchId],
+      );
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    app.log.error({ err: error }, "Could not claim remote sync events");
+    return;
+  } finally {
+    connection.release();
+  }
+
+  for (const event of events) {
+    let terminal = false;
+    let failure = "Remote sync request failed.";
+    try {
+      const payload = typeof event.payload === "string" ? JSON.parse(event.payload) : event.payload;
+      const response = await fetch(config.url, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${config.token}`, Accept: "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({ eventId: event.eventId, branchId: event.branchId, aggregateType: event.aggregateType, aggregateId: event.aggregateId, aggregateVersion: Number(event.aggregateVersion), eventType: event.eventType, occurredAt: event.createdAt, payload }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!response.ok) {
+        terminal = [400, 404, 409, 422].includes(response.status);
+        failure = `Remote sync endpoint returned HTTP ${response.status}.`;
+      } else {
+        let acknowledgement;
+        try { acknowledgement = await response.json(); } catch { acknowledgement = null; }
+        const accepted = acknowledgement?.eventId === event.eventId && (acknowledgement.accepted === true || acknowledgement.duplicate === true);
+        if (accepted) {
+          await pool.execute(
+            "UPDATE clinic_outbox SET delivery_status = 'DELIVERED', delivered_at = CURRENT_TIMESTAMP(3), locked_until = NULL, next_attempt_at = NULL, last_error = NULL WHERE event_id = ? AND branch_id = ?",
+            [event.eventId, branchId],
+          );
+          continue;
+        }
+        terminal = true;
+        failure = "Remote server did not acknowledge this event ID.";
+      }
+    } catch (error) {
+      failure = `Remote sync network error (${error instanceof Error ? error.name : "unknown"}).`;
+    }
+    const backoffSeconds = Math.min(900, 2 ** Math.min(event.attemptCount, 9)) + Math.floor(Math.random() * 5);
+    const nextAttempt = new Date(Date.now() + backoffSeconds * 1000);
+    await pool.execute(
+      `UPDATE clinic_outbox SET delivery_status = ?, locked_until = NULL, next_attempt_at = ?, last_error = ?
+       WHERE event_id = ? AND branch_id = ?`,
+      [terminal ? "BLOCKED" : "PENDING", terminal ? null : nextAttempt, failure, event.eventId, branchId],
+    );
+    app.log.warn({ eventId: event.eventId, status: terminal ? "BLOCKED" : "PENDING", attempt: event.attemptCount }, "Remote sync delivery was not acknowledged");
+  }
+  } finally {
+    remoteSyncRunning = false;
+  }
 }
 
 async function provisionInitialAdmin() {
@@ -357,6 +460,33 @@ app.post("/api/settings/medicine-sync", { preHandler: [requireRoles("admin")] },
     connection?.release();
     medicineSyncRunning = false;
   }
+});
+
+app.get("/api/settings/remote-sync", { preHandler: [requireRoles("admin")] }, async () => {
+  const [counts] = await pool.execute(
+    "SELECT delivery_status AS status, COUNT(*) AS eventCount FROM clinic_outbox WHERE branch_id = ? GROUP BY delivery_status",
+    [branchId],
+  );
+  const [delivered] = await pool.execute(
+    "SELECT MAX(delivered_at) AS lastDeliveredAt FROM clinic_outbox WHERE branch_id = ? AND delivery_status = 'DELIVERED'",
+    [branchId],
+  );
+  const [failed] = await pool.execute(
+    "SELECT last_error AS lastError FROM clinic_outbox WHERE branch_id = ? AND last_error IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+    [branchId],
+  );
+  const totals = Object.fromEntries(counts.map((row) => [row.status, Number(row.eventCount)]));
+  const config = remoteSyncConfig();
+  return { configured: config.configured, remoteHost: config.remoteHost, pending: totals.PENDING ?? 0, inFlight: totals.IN_FLIGHT ?? 0, delivered: totals.DELIVERED ?? 0, blocked: totals.BLOCKED ?? 0, lastDeliveredAt: delivered[0]?.lastDeliveredAt ?? null, lastError: failed[0]?.lastError ?? null };
+});
+
+app.post("/api/settings/remote-sync/retry-blocked", { preHandler: [requireRoles("admin")] }, async () => {
+  const [result] = await pool.execute(
+    `UPDATE clinic_outbox SET delivery_status = 'PENDING', next_attempt_at = CURRENT_TIMESTAMP(3), locked_until = NULL, last_error = NULL
+     WHERE branch_id = ? AND delivery_status = 'BLOCKED'`,
+    [branchId],
+  );
+  return { retried: result.affectedRows };
 });
 
 app.get("/api/visits", async () => {
@@ -907,5 +1037,9 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
 
 const address = process.env.CLINICOS_SERVER_HOST ?? "127.0.0.1";
 const port = Number(process.env.CLINICOS_SERVER_PORT ?? 3001);
+const remoteSyncTimer = setInterval(() => {
+  void dispatchOutboxBatch().catch((error) => app.log.error({ err: error }, "Remote sync worker failed"));
+}, 10_000);
+remoteSyncTimer.unref();
+app.addHook("onClose", async () => { clearInterval(remoteSyncTimer); await pool.end(); });
 await app.listen({ host: address, port });
-app.addHook("onClose", async () => pool.end());

@@ -28,6 +28,17 @@
 | Read POS handoffs | Branch receptionist/admin session; Billing view | Only visits in the branch with `AWAITING_POS`; response includes patient, consultation and prescription lines. | Read only; POS owns sale, payment and stock changes. | Repeating the read is safe. The UI supports queue search and refresh. |
 | Confirm POS sale | POS service with `CLINICOS_POS_CALLBACK_TOKEN`, or authorized receptionist/admin session in Billing view | Complete the sale in POS first. Visit must still be awaiting POS; sale/transaction ID required. Callback bearer token is a server secret of at least 32 characters and is accepted only on the POS sale endpoint. | Store the unique branch sale ID, set visit `COMPLETED`, increment version, and append `clinic.pos-sale-confirmed` to the outbox in one transaction. | Same visit and sale ID returns the already completed result. A conflicting sale ID or visit state is rejected. If the response is lost, retry with the same ID. |
 
+## ClinicOS implementation: branch outbox delivery
+
+| Behavior | Contract |
+| --- | --- |
+| Delivery endpoint | Branch sends each event to the configured remote origin at `POST /api/branch-sync/events` over HTTPS with a bearer token. |
+| Envelope | `eventId`, `branchId`, `aggregateType`, `aggregateId`, `aggregateVersion`, `eventType`, `occurredAt`, and `payload`. |
+| Acknowledgement | Remote receiver commits idempotently by `eventId`, then returns `{ eventId, accepted: true }` or `{ eventId, duplicate: true }`. Other responses are not treated as delivered. |
+| Retry and ordering | Branch records attempts, exponential backoff, expired in-flight locks, and the latest error. Earlier versions of a record must be acknowledged before later versions are sent. Invalid payload responses become blocked for administrator review. |
+| Operator view | Settings → Cloud sync shows pending, in-flight, delivered and blocked totals. An administrator may retry blocked events after resolving the receiver issue. |
+| Receiver requirement | The remote receiver is a separate deployment responsibility. It must authenticate the branch/token mapping, enforce branch identity and versions, deduplicate `eventId`, and commit before acknowledgement. |
+
 ## Registration rules — current code
 
 | Field or decision | Rule found | Evidence |
