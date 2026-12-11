@@ -231,17 +231,28 @@ app.get("/api/remote/visits", { preHandler: [requireRemoteAdmin] }, async (reque
 
 app.get("/api/remote/events", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
   const branchId = String(request.query?.branchId ?? "").trim();
+  const projectionStatus = text(String(request.query?.projectionStatus ?? ""), 20).toUpperCase();
+  const q = text(String(request.query?.q ?? ""), 100);
+  const fromDate = text(String(request.query?.fromDate ?? ""), 10);
+  const toDate = text(String(request.query?.toDate ?? ""), 10);
   const limit = Number(request.query?.limit ?? 50);
   if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (projectionStatus && !["APPLIED", "UNSUPPORTED"].includes(projectionStatus)) return reply.code(400).send({ error: "Projection status must be APPLIED or UNSUPPORTED." });
+  if (!validDateFilter(fromDate) || !validDateFilter(toDate) || (fromDate && toDate && fromDate > toDate)) return reply.code(400).send({ error: "Date range is invalid. Use YYYY-MM-DD and ensure the start is on or before the end." });
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
+  const term = `%${q}%`;
   const [rows] = await pool.execute(
     `SELECT event_id AS eventId, branch_id AS branchId, aggregate_type AS aggregateType,
        aggregate_id AS aggregateId, aggregate_version AS aggregateVersion, event_type AS eventType,
-       occurred_at AS occurredAt, received_at AS receivedAt, payload, projection_status AS projectionStatus,
+       occurred_at AS occurredAt, received_at AS receivedAt, projection_status AS projectionStatus,
        projection_error AS projectionError
      FROM remote_clinic_events WHERE (? = '' OR branch_id = ?)
+       AND (? = '' OR projection_status = ?)
+       AND (? = '' OR event_type LIKE ? OR aggregate_type LIKE ? OR aggregate_id LIKE ?)
+       AND (? = '' OR received_at >= ?) AND (? = '' OR received_at < DATE_ADD(?, INTERVAL 1 DAY))
      ORDER BY received_at DESC, event_id DESC LIMIT ?`,
-    [branchId, branchId, limit],
+    [branchId, branchId, projectionStatus, projectionStatus, q, term, term, term,
+      fromDate, `${fromDate} 00:00:00`, toDate, `${toDate} 00:00:00`, limit],
   );
   return rows;
 });
