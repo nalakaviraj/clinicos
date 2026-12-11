@@ -17,7 +17,9 @@ Start the remote oversight interface in another terminal with `npm run remote:ui
 
 ## Enroll a branch
 
-Generate a separate random sync token of at least 32 characters. Call `PUT /api/remote/branches/{branchId}` using the remote admin token and a JSON body with `branchName` and `token`. The receiver stores only the token's SHA-256 hash. The response never returns the token.
+An operator can enroll a branch from the console's Branch health panel. Enter the branch ID from local Settings → Branch location and its name. The console generates a 32-byte random sync key and sends it to `PUT /api/remote/branches/{branchId}`. The receiver stores only the SHA-256 hash; the key is shown once, so copy it before closing the dialog. Set it as `CLINICOS_REMOTE_SYNC_TOKEN` on the branch server, alongside the remote origin in `CLINICOS_REMOTE_SYNC_URL`, then restart the branch server and verify Cloud sync status.
+
+Re-enrolling an existing branch ID rotates its key. Update that branch server immediately, or it will stop syncing until the new key is installed. API users may still enroll through `PUT /api/remote/branches/{branchId}` with the remote admin bearer token and a JSON body containing `branchName` and `token`.
 
 Set the same branch sync token on the branch server as `CLINICOS_REMOTE_SYNC_TOKEN`, with `CLINICOS_REMOTE_SYNC_URL` set to the remote HTTPS origin without `/api`. The branch sends to `POST /api/branch-sync/events`.
 
