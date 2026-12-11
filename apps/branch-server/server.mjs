@@ -1080,21 +1080,35 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
     }
     const doctor = doctorRows[0].fullName;
     const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor, ...identity };
+    async function patientAlreadyActive(existingPatientId, existingMrn) {
+      const [activeVisits] = await connection.execute(
+        `SELECT chart_number AS chartNumber, status FROM clinic_visits
+         WHERE branch_id = ? AND patient_id = ? AND status IN ('WAITING_VITALS', 'WAITING_DOCTOR', 'AWAITING_POS')
+         ORDER BY created_at DESC LIMIT 1 FOR UPDATE`,
+        [branchId, existingPatientId],
+      );
+      if (activeVisits[0]) {
+        return `Patient ${existingMrn} already has an active visit (${activeVisits[0].chartNumber}, ${activeVisits[0].status.replaceAll('_', ' ').toLowerCase()}). No duplicate visit was created; open Active chart to continue that visit.`;
+      }
+      return `Possible duplicate patient found (${existingMrn}). No new record was created. Search Patients and verify the existing record before registering.`;
+    }
     const [identityMatches] = await connection.execute(
       "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND identity_type = ? AND identity_number = ? LIMIT 1 FOR UPDATE",
       [branchId, identity.identityType, identity.identityNumber],
     );
     if (identityMatches[0]) {
+      const message = await patientAlreadyActive(identityMatches[0].id, identityMatches[0].mrn);
       await connection.rollback();
-      return reply.code(409).send({ error: `This ID matches an existing patient (${identityMatches[0].mrn}). Search the patient list before registering.` });
+      return reply.code(409).send({ error: message });
     }
     const [duplicates] = await connection.execute(
       "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND first_name = ? AND last_name = ? AND phone = ? LIMIT 1 FOR UPDATE",
       [branchId, firstName, lastName, phone],
     );
     if (duplicates[0]) {
+      const message = await patientAlreadyActive(duplicates[0].id, duplicates[0].mrn);
       await connection.rollback();
-      return reply.code(409).send({ error: `Possible duplicate patient found (${duplicates[0].mrn}). Search the patient list before registering.` });
+      return reply.code(409).send({ error: message });
     }
     await connection.execute(
       "INSERT INTO clinic_patients (id, branch_id, mrn, first_name, last_name, phone, address, assigned_doctor, identity_type, identity_number, date_of_birth, gender) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
