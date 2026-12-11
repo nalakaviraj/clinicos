@@ -21,6 +21,7 @@
 | Register without an ID | Reception; receptionist/admin | Generate a branch-local `NOID-...` identity and retain the MRN. | Generated ID is not included in cloud sync. |
 | Register with NIC | Reception; receptionist/admin | Normalize spaces/hyphens and uppercase. Accept only source-validated old (`9 digits + V/X`) and new (12-digit) NIC formats with a real birth-day code; derive birth date and gender from the ID. | ID, birth date and gender stay on the branch. |
 | Register with Clergy, Senior or Other ID | Reception; receptionist/admin | Normalize uppercase; accept 4–32 characters matching letters, digits, slash or hyphen. Senior ID requires a valid DOB and age of at least 60. All DOBs must be real and not in the future. | ID and DOB stay on the branch. |
+| Assign doctor | Reception; receptionist/admin | Choose an active branch account with doctor or admin role. The server verifies that account again inside the patient-registration transaction. | Store the selected staff member's branch name; free-text or inactive assignments are rejected. |
 | Prevent duplicate identity | Branch database | A unique branch/type/ID key is the final backstop. A matching ID returns the existing MRN and asks staff to find the patient instead of silently merging or creating another record. | Patient identity keys are not sent in event payloads. |
 
 Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_AND_INTEGRATION_MAP.md` and `apps/web/src/lib/patientId.ts`; see migration `db/014_clinic_patient_identity.sql`.

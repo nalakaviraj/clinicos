@@ -280,6 +280,16 @@ const requirePosOrStaff = async (request, reply) => {
 
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
 
+app.get("/api/clinic/doctors", async () => {
+  const [rows] = await pool.execute(
+    `SELECT id, full_name AS fullName FROM clinic_users
+     WHERE branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin')
+     ORDER BY full_name, email`,
+    [branchId],
+  );
+  return rows;
+});
+
 app.post("/api/auth/login", async (request, reply) => {
   const email = String(request.body?.email ?? "").trim().toLowerCase();
   const password = String(request.body?.password ?? "");
@@ -1033,10 +1043,10 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
   const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
   const phone = String(body.phone ?? "").replace(/[\s()-]/g, "");
   const address = String(body.address ?? "").trim();
-  const doctor = String(body.doctor ?? "").trim();
+  const doctorId = String(body.doctorId ?? "").trim();
 
-  if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !doctor || doctor.length > 160) {
-    return reply.code(400).send({ error: "Enter a first name, last name, address and assigned doctor within the allowed lengths." });
+  if (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !uuidPattern.test(doctorId)) {
+    return reply.code(400).send({ error: "Enter a first name, last name, address, and select an active doctor." });
   }
   if (!/^0[1-9]\d{8}$/.test(phone)) return reply.code(400).send({ error: "Enter a valid Sri Lankan phone number in 0XXXXXXXXX format." });
   const timezone = await getBranchTimezone();
@@ -1056,11 +1066,20 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
   const mrn = `MRN-${suffix}`;
   const chartNumber = `CH-${suffix}`;
   const queueToken = `V-${suffix.slice(0, 6)}`;
-  const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor, ...identity };
   const visit = { id: visitId, patientId, branchId, chartNumber, queueToken, visitDate, status: "WAITING_VITALS" };
 
   try {
     await connection.beginTransaction();
+    const [doctorRows] = await connection.execute(
+      "SELECT full_name AS fullName FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin') LIMIT 1 FOR UPDATE",
+      [doctorId, branchId],
+    );
+    if (!doctorRows[0]) {
+      await connection.rollback();
+      return reply.code(409).send({ error: "The selected doctor is no longer active. Refresh the list and choose an active doctor." });
+    }
+    const doctor = doctorRows[0].fullName;
+    const patient = { id: patientId, branchId, mrn, firstName, lastName, phone, address, doctor, ...identity };
     const [identityMatches] = await connection.execute(
       "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND identity_type = ? AND identity_number = ? LIMIT 1 FOR UPDATE",
       [branchId, identity.identityType, identity.identityNumber],
