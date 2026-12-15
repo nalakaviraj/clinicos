@@ -27,6 +27,8 @@ Set the same branch sync token on the branch server as `CLINICOS_REMOTE_SYNC_TOK
 
 The event envelope contains `eventId`, `branchId`, `aggregateType`, `aggregateId`, `aggregateVersion`, `eventType`, `occurredAt`, and `payload`. The receiver authenticates the bearer token against the enrolled branch, verifies the payload branch identity when present, and requires the next aggregate version. It commits the event before returning `{ "eventId": "…", "accepted": true }`. An identical retry returns `{ "eventId": "…", "duplicate": true }`. A version gap returns HTTP 409 for branch retry; reused IDs with different content return 422.
 
+For supported Clinic projections, the receiver also checks that the visit or patient ID, payload version, date, and resulting status agree with the event envelope and transition type. Invalid supported-event payloads are durably recorded as `UNSUPPORTED` without changing their clinical read model, so operators can see the projection problem while the branch continues syncing later events.
+
 Remote admin APIs:
 
 - `GET /api/remote/branches`: enrolled branches and last received time/count.

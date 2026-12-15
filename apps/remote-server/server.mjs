@@ -91,16 +91,22 @@ async function projectPatient(connection, branchId, patient, version) {
 async function projectEvent(connection, event) {
   const { branchId, aggregateId, aggregateVersion, aggregateType, eventType } = event;
   const payload = event.payload;
+  const payloadBranchId = text(payload?.branchId, 36);
+  if (payloadBranchId && payloadBranchId !== branchId) return projectionError("Event payload branch does not match its envelope.");
   if (eventType === "clinic.patient-registered" && aggregateType === "clinic_patient") {
+    if (Number(payload.patient?.version) !== Number(aggregateVersion)) return projectionError("Patient event version does not match its envelope.");
     return projectPatient(connection, branchId, payload.patient, aggregateVersion);
   }
   if (["clinic.patient-registered", "clinic.visit-opened"].includes(eventType) && aggregateType === "clinic_visit") {
-    const patientResult = await projectPatient(connection, branchId, payload.patient, Number(payload.patient?.version ?? 1));
-    if (patientResult.status !== "APPLIED") return patientResult;
     const visit = payload.visit;
-    if (!visit || visit.id !== aggregateId || visit.patientId !== payload.patient?.id || !text(visit.chartNumber, 40) || !/^\d{4}-\d{2}-\d{2}$/.test(text(visit.visitDate, 10))) {
+    const allowedStatuses = eventType === "clinic.visit-opened" ? ["WAITING_VITALS", "WAITING_DOCTOR"] : ["WAITING_VITALS"];
+    if (!visit || visit.id !== aggregateId || visit.patientId !== payload.patient?.id || (visit.branchId && visit.branchId !== branchId)
+      || !text(visit.chartNumber, 40) || !validDateFilter(text(visit.visitDate, 10)) || !allowedStatuses.includes(text(visit.status, 40))
+      || (visit.status === "WAITING_DOCTOR" && !text(visit.doctorToken, 40))) {
       return projectionError("Visit registration event is missing its patient, chart number, or valid date.");
     }
+    const patientResult = await projectPatient(connection, branchId, payload.patient, Number(payload.patient?.version ?? 1));
+    if (patientResult.status !== "APPLIED") return patientResult;
     await connection.execute(
       `INSERT INTO remote_clinic_visits
        (branch_id, visit_id, patient_id, chart_number, visit_date, status, queue_token, doctor_token, version, created_at)
@@ -118,6 +124,24 @@ async function projectEvent(connection, event) {
   }
   if (!["clinic.vitals-recorded", "clinic.consultation-saved", "clinic.pos-sale-confirmed"].includes(eventType) || aggregateType !== "clinic_visit") {
     return projectionError(`No remote read model is defined for ${eventType}.`);
+  }
+  const expectedStatus = {
+    "clinic.vitals-recorded": "WAITING_DOCTOR",
+    "clinic.consultation-saved": ["AWAITING_POS", "COMPLETED"],
+    "clinic.pos-sale-confirmed": "COMPLETED",
+  }[eventType];
+  const statusIsValid = Array.isArray(expectedStatus) ? expectedStatus.includes(text(payload.status, 40)) : text(payload.status, 40) === expectedStatus;
+  if (payload.visitId !== aggregateId || Number(payload.version) !== Number(aggregateVersion) || !statusIsValid) {
+    return projectionError("Visit update identity, version, or status does not match the event envelope.");
+  }
+  if (eventType === "clinic.vitals-recorded" && (!payload.measurements || typeof payload.measurements !== "object" || Array.isArray(payload.measurements) || !text(payload.doctorToken, 40))) {
+    return projectionError("Vitals event is missing its measurements or doctor queue token.");
+  }
+  if (eventType === "clinic.consultation-saved" && (!payload.consultation || typeof payload.consultation !== "object" || Array.isArray(payload.consultation))) {
+    return projectionError("Consultation event is missing its clinical summary.");
+  }
+  if (eventType === "clinic.pos-sale-confirmed" && !text(payload.saleId, 100)) {
+    return projectionError("POS confirmation event is missing its sale ID.");
   }
   const [visitRows] = await connection.execute(
     "SELECT version FROM remote_clinic_visits WHERE branch_id = ? AND visit_id = ? FOR UPDATE",
