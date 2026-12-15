@@ -348,6 +348,46 @@ app.get("/api/remote/events", { preHandler: [requireRemoteAdmin] }, async (reque
   return rows;
 });
 
+app.post("/api/remote/events/:branchId/:eventId/reproject", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const branchId = String(request.params.branchId ?? "");
+  const eventId = String(request.params.eventId ?? "");
+  if (!uuidPattern.test(branchId) || !uuidPattern.test(eventId)) return reply.code(400).send({ error: "Branch or event ID is invalid." });
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      `SELECT event_id AS eventId, branch_id AS branchId, aggregate_type AS aggregateType,
+         aggregate_id AS aggregateId, aggregate_version AS aggregateVersion, event_type AS eventType,
+         occurred_at AS occurredAt, payload, projection_status AS projectionStatus
+       FROM remote_clinic_events WHERE branch_id = ? AND event_id = ? FOR UPDATE`,
+      [branchId, eventId],
+    );
+    const stored = rows[0];
+    if (!stored) {
+      await connection.rollback();
+      return reply.code(404).send({ error: "Remote event was not found." });
+    }
+    if (stored.projectionStatus === "APPLIED") {
+      await connection.commit();
+      return { eventId, projectionStatus: "APPLIED", alreadyApplied: true };
+    }
+    const payload = typeof stored.payload === "string" ? JSON.parse(stored.payload) : stored.payload;
+    const result = await projectEvent(connection, { ...stored, aggregateVersion: Number(stored.aggregateVersion), payload, occurredAt: new Date(stored.occurredAt) });
+    await connection.execute(
+      "UPDATE remote_clinic_events SET projection_status = ?, projection_error = ? WHERE branch_id = ? AND event_id = ?",
+      [result.status, result.error, branchId, eventId],
+    );
+    await connection.commit();
+    return { eventId, projectionStatus: result.status, error: result.error };
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error, eventId, branchId }, "Remote event re-projection failed");
+    return reply.code(500).send({ error: "Remote event could not be reprocessed. No partial projection was committed." });
+  } finally {
+    connection.release();
+  }
+});
+
 app.post("/api/branch-sync/events", async (request, reply) => {
   const event = request.body;
   const eventId = String(event?.eventId ?? "");
