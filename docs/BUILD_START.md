@@ -57,3 +57,9 @@ The branch server is the writer for branch-owned clinical work. The remote syste
 | P3: Remote POS | Central views show sync freshness; shared changes reach branches; any branch-owned remote write stays pending until branch confirmation |
 
 Do not use visual similarity to the old screens as a gate. Preserve verified business behavior while designing a clearer interface.
+
+## Current progress
+
+- **C1: Workflow contract — in progress.** The first workflow and validation catalogue is recorded in `CLINIC_WORKFLOW_CATALOGUE.md`; it still needs clinic staff review and sample-case sign-off.
+- **C2: Local branch flow — in progress.** The branch API and renderer can be started together with `npm run branch:lan`. The launcher detects the server computer's LAN address, waits for the API and UI to respond, and prints the client URL. The UI derives its API endpoint from that address, and additional clients can configure the same branch server from sign-in. Multi-computer registration → vitals → consultation, including during WAN loss, remains to be demonstrated before C2 passes.
+- **C3–P3 — not started for acceptance.** Some remote sync and Clinic-to-POS slices exist, but the gates above remain the required evidence.

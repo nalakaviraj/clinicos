@@ -11,6 +11,7 @@
   "scripts": {
     "dev": "npm run dev --workspace branch-web",
     "dev:lan": "npm run dev --workspace branch-web -- --host 0.0.0.0",
+    "branch:lan": "node --env-file-if-exists=.env.branch.local scripts/branch-lan.mjs",
     "remote:ui": "npm run dev --workspace remote-web",
     "remote:build": "npm run build --workspace remote-web",
     "branch:dev": "node apps/branch-server/server.mjs",
