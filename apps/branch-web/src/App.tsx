@@ -11,6 +11,7 @@ type VitalSet = { heightCm: number | null; weightKg: number | null; bpSystolic: 
 type Patient = { id: string; name: string; mrn: string; phone: string; visit: string; visitDate: string; stage: Stage; doctor: string; time: string; vitals: VitalSet | null }
 type AuthUser = { id: string; branchId: string; email: string; fullName: string; role: 'receptionist' | 'doctor' | 'admin' }
 type DoctorOption = { id: string; fullName: string }
+type DashboardSummary = { visitDate: string; visitCount: number; activeVisits: number; waitingVitals: number; waitingDoctor: number; awaitingPos: number; completedVisits: number }
 type View = 'Dashboard' | 'Active chart' | 'Patients' | 'Vitals' | 'Consultations' | 'Billing' | 'Reports' | 'Settings'
 const savedBranchApi = localStorage.getItem('clinicos_branch_api_url')
 const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? savedBranchApi ?? (window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : `${window.location.protocol}//${window.location.hostname}:3001`)
@@ -56,6 +57,7 @@ function App() {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('All visits')
   const [dashboardDate, setDashboardDate] = useState(() => dateInTimezone('Asia/Colombo'))
+  const [dashboardSummary, setDashboardSummary] = useState<DashboardSummary | null>(null)
   const [showRegistration, setShowRegistration] = useState(false)
   const [registrationIdentityType, setRegistrationIdentityType] = useState('NOID')
   const [showVitals, setShowVitals] = useState(false)
@@ -120,28 +122,38 @@ function App() {
       if (refreshing) return
       refreshing = true
       try {
-        const response = await fetch(`${branchApi}/api/visits`, {
+        const visitQuery = new URLSearchParams()
+        if (view === 'Dashboard') visitQuery.set('visitDate', dashboardDate)
+        const queryString = visitQuery.toString()
+        const visitsRequest = fetch(`${branchApi}/api/visits${queryString ? `?${queryString}` : ''}`, {
           headers: { Authorization: `Bearer ${authToken}` }, signal: AbortSignal.timeout(5000),
         })
-        if (response.status === 401) {
+        const summaryRequest = view === 'Dashboard' ? fetch(`${branchApi}/api/dashboard/summary?visitDate=${encodeURIComponent(dashboardDate)}`, {
+          headers: { Authorization: `Bearer ${authToken}` }, signal: AbortSignal.timeout(5000),
+        }) : Promise.resolve(null)
+        const [response, summaryResponse] = await Promise.all([visitsRequest, summaryRequest])
+        if (response.status === 401 || summaryResponse?.status === 401) {
           sessionStorage.removeItem('clinicos_session'); setAuthToken(''); setAuthUser(null)
           return
         }
-        if (!response.ok) throw new Error('Branch queue unavailable')
+        if (!response.ok || (summaryResponse && !summaryResponse.ok)) throw new Error('Branch queue unavailable')
         const rows = await response.json()
         if (!Array.isArray(rows)) throw new Error('Invalid branch queue response')
         if (!active) return
         const latest = mapVisitRows(rows, branchTimezone)
+        const summary = summaryResponse ? await summaryResponse.json() : null
         setPatients(latest)
+        if (summary && summary.visitDate === dashboardDate) setDashboardSummary(summary)
         setSelected(current => current ? latest.find(visit => visit.id === current.id) ?? current : null)
         setServerState('connected')
       } catch {
         if (active) setServerState('offline')
       } finally { refreshing = false }
     }
+    void refreshVisits()
     const timer = window.setInterval(() => void refreshVisits(), 5000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [authToken, authUser, branchTimezone])
+  }, [authToken, authUser, branchTimezone, view, dashboardDate])
 
   useEffect(() => {
     setFilter(view === 'Consultations' ? 'Waiting for doctor' : 'All visits')
@@ -204,11 +216,12 @@ function App() {
   }), [patients, search, filter, view, dashboardDate])
   const dashboardPatients = patients.filter(p => p.visitDate === dashboardDate)
   const countedPatients = view === 'Dashboard' ? dashboardPatients : patients
+  const summaryIsCurrent = dashboardSummary?.visitDate === dashboardDate
   const counts = {
-    active: countedPatients.filter(p => p.stage !== 'Completed').length,
-    vitals: countedPatients.filter(p => p.stage === 'Waiting for vitals').length,
-    doctor: countedPatients.filter(p => p.stage === 'Waiting for doctor').length,
-    pos: countedPatients.filter(p => p.stage === 'Awaiting POS').length,
+    active: view === 'Dashboard' && summaryIsCurrent ? dashboardSummary.activeVisits : countedPatients.filter(p => p.stage !== 'Completed').length,
+    vitals: view === 'Dashboard' && summaryIsCurrent ? dashboardSummary.waitingVitals : countedPatients.filter(p => p.stage === 'Waiting for vitals').length,
+    doctor: view === 'Dashboard' && summaryIsCurrent ? dashboardSummary.waitingDoctor : countedPatients.filter(p => p.stage === 'Waiting for doctor').length,
+    pos: view === 'Dashboard' && summaryIsCurrent ? dashboardSummary.awaitingPos : countedPatients.filter(p => p.stage === 'Awaiting POS').length,
   }
   async function register(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -311,7 +324,7 @@ function App() {
       <div className="content"><div className="page-heading"><div><div className="eyebrow">CLINIC OPERATIONS <span>·</span> {branchName.toUpperCase()}</div><h1>{title}</h1><p>{subtitle}</p></div>{['receptionist', 'admin'].includes(authUser.role) && view !== 'Billing' && <button className="primary" onClick={() => setShowRegistration(true)}>＋ New patient</button>}</div>
       {notice && <div className="notice" role="status"><span>ⓘ</span>{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
       {view === 'Dashboard' && <><div className="section-head dashboard-section-head"><div><h2>Live patient flow</h2><p>Summary and visits for {formatCalendarDate(dashboardDate)}.</p></div><div className="dashboard-actions"><label>Activity date<input aria-label="Dashboard activity date" type="date" value={dashboardDate} max={dateInTimezone(branchTimezone)} onChange={event => setDashboardDate(event.target.value)} /></label><button className="text-button" onClick={() => setView('Active chart')}>View active chart →</button></div></div><div className="summary-grid"><Stat label="ACTIVE VISITS" value={counts.active} detail="Patients in progress" icon="◫" tone="blue"/><Stat label="WAITING FOR VITALS" value={counts.vitals} detail="Ready for nurse" icon="♥" tone="sky"/><Stat label="WAITING FOR DOCTOR" value={counts.doctor} detail="In consultation queue" icon="✚" tone="amber"/><Stat label="AWAITING POS" value={counts.pos} detail="Consultation finished" icon="▤" tone="violet"/></div></>}
-      {(view === 'Dashboard' || view === 'Active chart' || view === 'Consultations') ? <div className="panel"><div className="panel-top"><div><h3>{view === 'Consultations' ? 'Doctor queue' : view === 'Dashboard' ? `Visits on ${formatCalendarDate(dashboardDate)}` : 'Active visits'}</h3><p>{visible.length} visits shown at this branch</p></div><div className="filters"><input aria-label="Search patients" placeholder="⌕  Search name, MRN, phone..." value={search} onChange={e => setSearch(e.target.value)}/><select aria-label="Filter visits" value={filter} onChange={e => setFilter(e.target.value)}><option>All visits</option>{Object.keys(stageClass).map(s => <option key={s}>{s}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>VISIT</th><th>DOCTOR</th><th>VISIT DATE · TIME</th><th>STATUS</th><th></th></tr></thead><tbody>{visible.map(p => <tr key={p.id}><td><div className="person"><span className="avatar">{initials(p.name)}</span><div><strong>{p.name}</strong><small>{p.mrn} · {p.phone}</small></div></div></td><td>{p.visit}</td><td>{p.doctor}</td><td>{formatCalendarDate(p.visitDate)} · {p.time}</td><td><span className={`status ${stageClass[p.stage]}`}><i/>{p.stage}</span></td><td><button className="row-action" onClick={() => setSelected(p)}>Open →</button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No matching visits. Try another search or filter.</div>}</div></div> : view === 'Vitals' ? <VitalsWorkspace api={branchApi} token={authToken} timezone={branchTimezone} waitingCount={counts.vitals}/> : view === 'Patients' ? <PatientsWorkspace api={branchApi} token={authToken} canEdit={['receptionist', 'admin'].includes(authUser.role)} timezone={branchTimezone} doctors={doctors} onVisitCreated={visit => { setPatients(list => [visit, ...list.filter(existing => existing.id !== visit.id)]); setView('Active chart'); setNotice(visit.stage === 'Waiting for doctor' ? `${visit.name} checked in directly to the doctor queue.` : `${visit.name} checked in and added to the vitals queue.`) }}/> : view === 'Billing' && ['receptionist', 'admin'].includes(authUser.role) ? <PosHandoffWorkspace api={branchApi} token={authToken} timezone={branchTimezone} onSaleConfirmed={visitId => setPatients(list => list.map(patient => patient.id === visitId ? { ...patient, stage: 'Completed' } : patient))}/> : view === 'Settings' && authUser.role === 'admin' ? <AdminSettings api={branchApi} token={authToken} onBranchUpdate={branch => { setBranchName(branch.branchName); setBranchTimezone(branch.timezone) }}/> : <div className="panel placeholder"><span className="placeholder-icon">▤</span><h2>{view} workspace</h2><p>{view === 'Settings' ? 'Only a branch administrator can manage settings.' : view === 'Billing' ? 'Only reception and admin can process Clinic billing handoffs.' : 'This area is planned. The first runnable slice focuses on the patient journey.'}</p></div>}
+      {(view === 'Dashboard' || view === 'Active chart' || view === 'Consultations') ? <div className="panel"><div className="panel-top"><div><h3>{view === 'Consultations' ? 'Doctor queue' : view === 'Dashboard' ? `Visits on ${formatCalendarDate(dashboardDate)}` : 'Active visits'}</h3><p>{view === 'Dashboard' && summaryIsCurrent && dashboardSummary.visitCount > 200 ? `Showing latest 200 of ${dashboardSummary.visitCount} visits for this date` : `${visible.length} visits shown at this branch`}</p></div><div className="filters"><input aria-label="Search patients" placeholder="⌕  Search name, MRN, phone..." value={search} onChange={e => setSearch(e.target.value)}/><select aria-label="Filter visits" value={filter} onChange={e => setFilter(e.target.value)}><option>All visits</option>{Object.keys(stageClass).map(s => <option key={s}>{s}</option>)}</select></div></div><div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>VISIT</th><th>DOCTOR</th><th>VISIT DATE · TIME</th><th>STATUS</th><th></th></tr></thead><tbody>{visible.map(p => <tr key={p.id}><td><div className="person"><span className="avatar">{initials(p.name)}</span><div><strong>{p.name}</strong><small>{p.mrn} · {p.phone}</small></div></div></td><td>{p.visit}</td><td>{p.doctor}</td><td>{formatCalendarDate(p.visitDate)} · {p.time}</td><td><span className={`status ${stageClass[p.stage]}`}><i/>{p.stage}</span></td><td><button className="row-action" onClick={() => setSelected(p)}>Open →</button></td></tr>)}</tbody></table>{visible.length === 0 && <div className="empty">No matching visits. Try another search or filter.</div>}</div></div> : view === 'Vitals' ? <VitalsWorkspace api={branchApi} token={authToken} timezone={branchTimezone} waitingCount={counts.vitals}/> : view === 'Patients' ? <PatientsWorkspace api={branchApi} token={authToken} canEdit={['receptionist', 'admin'].includes(authUser.role)} timezone={branchTimezone} doctors={doctors} onVisitCreated={visit => { setPatients(list => [visit, ...list.filter(existing => existing.id !== visit.id)]); setView('Active chart'); setNotice(visit.stage === 'Waiting for doctor' ? `${visit.name} checked in directly to the doctor queue.` : `${visit.name} checked in and added to the vitals queue.`) }}/> : view === 'Billing' && ['receptionist', 'admin'].includes(authUser.role) ? <PosHandoffWorkspace api={branchApi} token={authToken} timezone={branchTimezone} onSaleConfirmed={visitId => setPatients(list => list.map(patient => patient.id === visitId ? { ...patient, stage: 'Completed' } : patient))}/> : view === 'Settings' && authUser.role === 'admin' ? <AdminSettings api={branchApi} token={authToken} onBranchUpdate={branch => { setBranchName(branch.branchName); setBranchTimezone(branch.timezone) }}/> : <div className="panel placeholder"><span className="placeholder-icon">▤</span><h2>{view} workspace</h2><p>{view === 'Settings' ? 'Only a branch administrator can manage settings.' : view === 'Billing' ? 'Only reception and admin can process Clinic billing handoffs.' : 'This area is planned. The first runnable slice focuses on the patient journey.'}</p></div>}
       <div className="demo-foot">Development preview · Use synthetic records while the branch workflow is being validated</div>
       </div>
     </main>

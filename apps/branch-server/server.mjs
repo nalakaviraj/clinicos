@@ -557,7 +557,11 @@ app.post("/api/settings/remote-sync/retry-blocked", { preHandler: [requireRoles(
   return { retried: result.affectedRows };
 });
 
-app.get("/api/visits", async () => {
+app.get("/api/visits", async (request, reply) => {
+  const visitDate = String(request.query?.visitDate ?? "").trim();
+  if (visitDate && (!isCalendarDate(visitDate) || visitDate > todayInTimezone(await getBranchTimezone()))) {
+    return reply.code(400).send({ error: "Visit filter date must be a valid branch-local date that is not in the future." });
+  }
   const [rows] = await pool.execute(
     `SELECT v.id AS visitId, v.patient_id AS patientId, p.mrn, p.first_name AS firstName,
       p.last_name AS lastName, p.phone, p.assigned_doctor AS doctor, v.chart_number AS chartNumber,
@@ -569,10 +573,35 @@ app.get("/api/visits", async () => {
       vt.notes AS vitalNotes
      FROM clinic_visits v JOIN clinic_patients p ON p.id = v.patient_id
      LEFT JOIN clinic_vitals vt ON vt.visit_id = v.id AND vt.branch_id = v.branch_id
-     WHERE v.branch_id = ? AND p.branch_id = ? ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 200`,
-    [branchId, branchId],
+     WHERE v.branch_id = ? AND p.branch_id = ? AND (? = '' OR v.visit_date = ?)
+     ORDER BY v.visit_date DESC, v.created_at DESC LIMIT 200`,
+    [branchId, branchId, visitDate, visitDate],
   );
   return rows;
+});
+
+app.get("/api/dashboard/summary", async (request, reply) => {
+  const timezone = await getBranchTimezone();
+  const visitDate = String(request.query?.visitDate ?? todayInTimezone(timezone)).trim();
+  if (!isCalendarDate(visitDate) || visitDate > todayInTimezone(timezone)) {
+    return reply.code(400).send({ error: "Dashboard date must be a valid branch-local date that is not in the future." });
+  }
+  const [rows] = await pool.execute(
+    `SELECT COUNT(*) AS visitCount,
+       SUM(status IN ('WAITING_VITALS', 'WAITING_DOCTOR', 'AWAITING_POS')) AS activeVisits,
+       SUM(status = 'WAITING_VITALS') AS waitingVitals,
+       SUM(status = 'WAITING_DOCTOR') AS waitingDoctor,
+       SUM(status = 'AWAITING_POS') AS awaitingPos,
+       SUM(status = 'COMPLETED') AS completedVisits
+     FROM clinic_visits WHERE branch_id = ? AND visit_date = ?`,
+    [branchId, visitDate],
+  );
+  const result = rows[0] ?? {};
+  return {
+    visitDate, visitCount: Number(result.visitCount ?? 0), activeVisits: Number(result.activeVisits ?? 0),
+    waitingVitals: Number(result.waitingVitals ?? 0), waitingDoctor: Number(result.waitingDoctor ?? 0),
+    awaitingPos: Number(result.awaitingPos ?? 0), completedVisits: Number(result.completedVisits ?? 0),
+  };
 });
 
 app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionist", "doctor", "admin")] }, async (request, reply) => {
