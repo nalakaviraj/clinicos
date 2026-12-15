@@ -51,7 +51,7 @@ Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_A
 | Delivery endpoint | Branch sends each event to the configured remote origin at `POST /api/branch-sync/events` over HTTPS with a bearer token. |
 | Envelope | `eventId`, `branchId`, `aggregateType`, `aggregateId`, `aggregateVersion`, `eventType`, `occurredAt`, and `payload`. |
 | Acknowledgement | Remote receiver commits idempotently by `eventId`, then returns `{ eventId, accepted: true }` or `{ eventId, duplicate: true }`. Other responses are not treated as delivered. |
-| Retry and ordering | Branch records attempts, exponential backoff, expired in-flight locks, and the latest error. Earlier versions of a record must be acknowledged before later versions are sent. Invalid payload responses become blocked for administrator review. |
+| Retry and ordering | Branch records attempts, exponential backoff capped at about one minute, expired in-flight locks, and the latest error. Earlier versions of a record must be acknowledged before later versions are sent. Invalid payload responses become blocked for administrator review. Remote outages do not block committed branch work; queued events resume delivery when connectivity returns. |
 | Operator view | Settings → Cloud sync shows pending, in-flight, delivered and blocked totals. An administrator may retry blocked events after resolving the receiver issue. |
 | Receiver requirement | The remote receiver is a separate deployment responsibility. It must authenticate the branch/token mapping, enforce branch identity and versions, deduplicate `eventId`, and commit before acknowledgement. |
 

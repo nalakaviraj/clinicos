@@ -211,7 +211,7 @@ async function dispatchOutboxBatch() {
     } catch (error) {
       failure = `Remote sync network error (${error instanceof Error ? error.name : "unknown"}).`;
     }
-    const backoffSeconds = Math.min(900, 2 ** Math.min(event.attemptCount, 9)) + Math.floor(Math.random() * 5);
+    const backoffSeconds = Math.min(60, 2 ** Math.min(event.attemptCount, 6)) + Math.floor(Math.random() * 5);
     const nextAttempt = new Date(Date.now() + backoffSeconds * 1000);
     await pool.execute(
       `UPDATE clinic_outbox SET delivery_status = ?, locked_until = NULL, next_attempt_at = ?, last_error = ?
