@@ -14,7 +14,9 @@ type DoctorOption = { id: string; fullName: string }
 type DashboardSummary = { visitDate: string; visitCount: number; activeVisits: number; waitingVitals: number; waitingDoctor: number; awaitingPos: number; completedVisits: number }
 type View = 'Dashboard' | 'Active chart' | 'Patients' | 'Vitals' | 'Consultations' | 'Billing' | 'Reports' | 'Settings'
 const savedBranchApi = localStorage.getItem('clinicos_branch_api_url')
-const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? savedBranchApi ?? (window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : `${window.location.protocol}//${window.location.hostname}:3001`)
+const branchServerPage = window.location.protocol !== 'file:' && window.location.port === '3001'
+const defaultBranchApi = window.location.protocol === 'file:' ? 'http://127.0.0.1:3001' : branchServerPage ? window.location.origin : `${window.location.protocol}//${window.location.hostname}:3001`
+const branchApi = import.meta.env.VITE_BRANCH_API_URL ?? (branchServerPage ? defaultBranchApi : savedBranchApi ?? defaultBranchApi)
 const nav: { group: string; items: View[] }[] = [
   { group: 'WORKSPACE', items: ['Dashboard', 'Active chart'] },
   { group: 'CLINICAL', items: ['Patients', 'Vitals', 'Consultations'] },
