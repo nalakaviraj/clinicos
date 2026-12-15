@@ -16,13 +16,14 @@ function displayDate(value: unknown) {
   const [year, month, day] = date.split('-')
   return `${day}/${month}/${year}`
 }
+function displayDateTime(value: unknown) { return value ? new Date(String(value)).toLocaleString('en-LK') : '—' }
 function csvValue(value: unknown) {
   const text = String(value ?? '')
   const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text
   return `"${safe.replaceAll('"', '""')}"`
 }
 
-const definitions: Record<Exclude<ReportKind, 'Activity log'>, { endpoint: string; columns: { label: string; key: string; format?: (value: unknown) => string }[] }> = {
+const definitions: Record<ReportKind, { endpoint: string; columns: { label: string; key: string; format?: (value: unknown) => string }[] }> = {
   Patients: { endpoint: '/api/reports/patients', columns: [
     { label: 'PATIENT', key: 'patientName' }, { label: 'MRN', key: 'mrn' }, { label: 'PHONE', key: 'phone' },
     { label: 'CLINICIAN', key: 'doctor' }, { label: 'VISITS', key: 'visitCount' }, { label: 'LAST VISIT', key: 'lastVisitDate', format: displayDate },
@@ -38,9 +39,14 @@ const definitions: Record<Exclude<ReportKind, 'Activity log'>, { endpoint: strin
     { label: 'DATE', key: 'visitDate', format: displayDate }, { label: 'BLOOD PRESSURE', key: 'bloodPressure' },
     { label: 'PULSE', key: 'pulse' }, { label: 'TEMP °C', key: 'temperatureC' }, { label: 'SpO₂', key: 'spo2' },
   ] },
+  'Activity log': { endpoint: '/api/reports/activity', columns: [
+    { label: 'WHEN', key: 'occurredAt', format: displayDateTime }, { label: 'STAFF', key: 'actorName' },
+    { label: 'ROLE', key: 'actorRole' }, { label: 'ACTION', key: 'action' },
+    { label: 'RECORD TYPE', key: 'entityType' }, { label: 'RECORD ID', key: 'entityId' },
+  ] },
 }
 
-export default function ReportsWorkspace({ api, token, timezone }: { api: string; token: string; timezone: string }) {
+export default function ReportsWorkspace({ api, token, timezone, role }: { api: string; token: string; timezone: string; role: 'receptionist' | 'doctor' | 'admin' }) {
   const today = branchToday(timezone)
   const [kind, setKind] = useState<ReportKind>('Patients')
   const [query, setQuery] = useState('')
@@ -51,7 +57,6 @@ export default function ReportsWorkspace({ api, token, timezone }: { api: string
   const [notice, setNotice] = useState('')
 
   useEffect(() => {
-    if (kind === 'Activity log') { setRows([]); setLoading(false); setNotice(''); return }
     let active = true
     const timer = window.setTimeout(async () => {
       setLoading(true); setNotice('')
@@ -70,7 +75,6 @@ export default function ReportsWorkspace({ api, token, timezone }: { api: string
   }, [api, token, kind, query, from, to])
 
   function exportCsv() {
-    if (kind === 'Activity log') return
     const columns = definitions[kind].columns
     const csv = [columns.map(column => csvValue(column.label)).join(','), ...rows.map(row => columns.map(column => csvValue(column.format ? column.format(row[column.key]) : row[column.key])).join(','))].join('\r\n')
     const url = URL.createObjectURL(new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' }))
@@ -79,14 +83,13 @@ export default function ReportsWorkspace({ api, token, timezone }: { api: string
     URL.revokeObjectURL(url)
   }
 
-  const reportColumns = kind === 'Activity log' ? [] : definitions[kind].columns
+  const reportColumns = definitions[kind].columns
+  const availableKinds: ReportKind[] = role === 'admin' ? ['Patients', 'Consultations', 'Vitals', 'Activity log'] : ['Patients', 'Consultations', 'Vitals']
   return <section className="panel reports-workspace">
-    <div className="report-tabs" role="tablist" aria-label="Report type">{(['Patients', 'Consultations', 'Vitals', 'Activity log'] as const).map(item => <button key={item} className={kind === item ? 'selected' : ''} role="tab" aria-selected={kind === item} onClick={() => setKind(item)}>{item}</button>)}</div>
-    {kind === 'Activity log' ? <div className="report-coming-soon"><span>◷</span><h2>Activity log is not ready yet</h2><p>The system does not yet capture all staff actions in one audit trail. Patient profile edits are stored separately but are not included in this report.</p></div> : <>
-      <div className="panel-top report-filters"><div><h3>{kind} report</h3><p>{kind === 'Patients' ? 'Patients with visits in the selected date range.' : `Branch ${kind.toLowerCase()} recorded within the selected visit dates.`} Latest 200 rows.</p></div><div className="report-controls"><input aria-label="Search report" placeholder="Search name, MRN, visit…" value={query} onChange={event => setQuery(event.target.value)} /><label>From<input aria-label="Report from date" type="date" value={from} max={to || today} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="Report to date" type="date" value={to} min={from || undefined} max={today} onChange={event => setTo(event.target.value)} /></label><button className="secondary" type="button" onClick={exportCsv} disabled={!rows.length}>Export CSV</button></div></div>
-      {notice && <div className="settings-notice" role="status">{notice}</div>}
-      <div className="report-result-count">{loading ? 'Loading report…' : `${rows.length} records`}</div>
-      <div className="table-wrap"><table className="report-table"><thead><tr>{reportColumns.map(column => <th key={column.key}>{column.label}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={String(row.patientId ?? row.consultationId ?? row.vitalId ?? index)}>{reportColumns.map(column => <td key={column.key}>{column.format ? column.format(row[column.key]) : row[column.key] == null || row[column.key] === '' ? '—' : String(row[column.key])}</td>)}</tr>)}</tbody></table>{!loading && !notice && rows.length === 0 && <div className="empty">No {kind.toLowerCase()} found for this date range.</div>}</div>
-    </>}
+    <div className="report-tabs" role="tablist" aria-label="Report type">{availableKinds.map(item => <button key={item} className={kind === item ? 'selected' : ''} role="tab" aria-selected={kind === item} onClick={() => setKind(item)}>{item}</button>)}</div>
+    <div className="panel-top report-filters"><div><h3>{kind} report</h3><p>{kind === 'Patients' ? 'Patients with visits in the selected date range.' : kind === 'Activity log' ? 'Successful branch changes. Clinical note values are excluded.' : `Branch ${kind.toLowerCase()} recorded within the selected visit dates.`} Latest 200 rows.</p></div><div className="report-controls"><input aria-label="Search report" placeholder={kind === 'Activity log' ? 'Search staff, action, record…' : 'Search name, MRN, visit…'} value={query} onChange={event => setQuery(event.target.value)} /><label>From<input aria-label="Report from date" type="date" value={from} max={to || today} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="Report to date" type="date" value={to} min={from || undefined} max={today} onChange={event => setTo(event.target.value)} /></label><button className="secondary" type="button" onClick={exportCsv} disabled={!rows.length}>Export CSV</button></div></div>
+    {notice && <div className="settings-notice" role="status">{notice}</div>}
+    <div className="report-result-count">{loading ? 'Loading report…' : `${rows.length} records`}</div>
+    <div className="table-wrap"><table className="report-table"><thead><tr>{reportColumns.map(column => <th key={column.key}>{column.label}</th>)}</tr></thead><tbody>{rows.map((row, index) => <tr key={String(row.patientId ?? row.consultationId ?? row.vitalId ?? row.activityId ?? index)}>{reportColumns.map(column => <td key={column.key}>{column.format ? column.format(row[column.key]) : row[column.key] == null || row[column.key] === '' ? '—' : String(row[column.key])}</td>)}</tr>)}</tbody></table>{!loading && !notice && rows.length === 0 && <div className="empty">No {kind.toLowerCase()} found for this date range.</div>}</div>
   </section>
 }

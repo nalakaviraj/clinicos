@@ -31,6 +31,18 @@ function publicUser(row) {
   return { id: row.id, branchId: row.branch_id, email: row.email, fullName: row.full_name, role: row.role };
 }
 
+async function writeActivity(connection, request, action, entityType, entityId = null) {
+  const actor = request.auth ?? (request.posCallback
+    ? { id: null, fullName: "POS integration", role: "service" }
+    : { id: null, fullName: "System", role: "system" });
+  await connection.execute(
+    `INSERT INTO clinic_activity_log
+      (id, branch_id, actor_user_id, actor_name, actor_role, action, entity_type, entity_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [randomUUID(), branchId, actor.id, actor.fullName, actor.role, action, entityType, entityId],
+  );
+}
+
 async function hashPassword(password) {
   const salt = randomBytes(16);
   const derived = await scryptAsync(password, salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
@@ -60,6 +72,24 @@ function todayInTimezone(timezone) {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${values.year}-${values.month}-${values.day}`;
+}
+
+function branchLocalMidnightUtc(value, timezone) {
+  const [year, month, day] = value.split("-").map(Number);
+  const target = Date.UTC(year, month - 1, day);
+  let instant = target;
+  const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+  for (let pass = 0; pass < 3; pass++) {
+    const parts = formatter.formatToParts(new Date(instant));
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    const renderedAsUtc = Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day), Number(values.hour), Number(values.minute), Number(values.second));
+    instant = target - (renderedAsUtc - instant);
+  }
+  return new Date(instant);
+}
+
+function nextCalendarDate(value) {
+  return new Date(Date.parse(`${value}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 }
 
 function isCalendarDate(value) {
@@ -271,6 +301,32 @@ app.addHook("preHandler", async (request, reply) => {
   if (!rows[0]) return reply.code(401).send({ error: "Your session has expired. Sign in again." });
   request.auth = publicUser(rows[0]);
   request.sessionTokenHash = tokenHash;
+});
+
+const transactionAuditedRoutes = new Set([
+  "/api/visits/:visitId/vitals",
+  "/api/visits/:visitId/consultation",
+  "/api/visits/:visitId/pos-sale",
+  "/api/patients/:patientId/check-in",
+  "/api/patients/:patientId",
+  "/api/patients",
+]);
+const auditedMutationRoutes = new Map([
+  ["POST /api/auth/logout", ["SESSION_ENDED", "session"]],
+  ["POST /api/auth/users", ["STAFF_ACCOUNT_CREATED", "staff"]],
+  ["PATCH /api/auth/users/:userId", ["STAFF_ACCOUNT_UPDATED", "staff"]],
+  ["PATCH /api/settings/branch", ["BRANCH_SETTINGS_UPDATED", "branch_settings"]],
+  ["POST /api/settings/medicine-sync", ["MEDICINE_CATALOGUE_SYNCED", "medicine_catalogue"]],
+  ["POST /api/settings/remote-sync/retry-blocked", ["BLOCKED_SYNC_EVENTS_RETRIED", "remote_sync"]],
+]);
+app.addHook("onResponse", async (request, reply) => {
+  const route = request.routeOptions.url;
+  if (reply.statusCode >= 400 || transactionAuditedRoutes.has(route)) return;
+  const mapped = auditedMutationRoutes.get(`${request.method} ${route}`);
+  if (!mapped) return;
+  const entityId = request.params?.userId ?? (mapped[1] === "branch_settings" ? branchId : null);
+  try { await writeActivity(pool, request, mapped[0], mapped[1], entityId); }
+  catch (error) { request.log.error({ err: error, route }, "Activity log record failed"); }
 });
 
 const requireRoles = (...roles) => async (request, reply) => {
@@ -668,6 +724,7 @@ app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionis
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.vitals-recorded', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
     );
+    await writeActivity(connection, request, "VITALS_RECORDED", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ visitId, vitalId, doctorToken, status: "WAITING_DOCTOR", version: nextVersion });
   } catch (error) {
@@ -838,6 +895,7 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.consultation-saved', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
     );
+    await writeActivity(connection, request, "CONSULTATION_SAVED", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ consultationId, visitId, status, version: nextVersion });
   } catch (error) {
@@ -918,6 +976,7 @@ app.post("/api/visits/:visitId/pos-sale", { preHandler: [requirePosOrStaff] }, a
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.pos-sale-confirmed', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
     );
+    await writeActivity(connection, request, "POS_SALE_CONFIRMED", "visit", visitId);
     await connection.commit();
     return reply.code(200).send({ visitId, saleId, status: "COMPLETED", version: nextVersion });
   } catch (error) {
@@ -951,6 +1010,29 @@ app.get("/api/vitals", async (request, reply) => {
        AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, v.chart_number))) > 0)
      ORDER BY v.visit_date DESC, vt.created_at DESC LIMIT 200`,
     [branchId, from, from, to, to, query, query],
+  );
+  return rows;
+});
+
+app.get("/api/reports/activity", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid branch-local date range that is not in the future." });
+  }
+  const fromUtc = from ? branchLocalMidnightUtc(from, timezone) : null;
+  const toUtc = to ? branchLocalMidnightUtc(nextCalendarDate(to), timezone) : null;
+  const [rows] = await pool.execute(
+    `SELECT id AS activityId, actor_name AS actorName, actor_role AS actorRole, action,
+      entity_type AS entityType, entity_id AS entityId, occurred_at AS occurredAt
+     FROM clinic_activity_log
+     WHERE branch_id = ? AND (? IS NULL OR occurred_at >= ?) AND (? IS NULL OR occurred_at < ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', actor_name, actor_role, action, entity_type, entity_id))) > 0)
+     ORDER BY occurred_at DESC, id DESC LIMIT 200`,
+    [branchId, fromUtc, fromUtc, toUtc, toUtc, query, query],
   );
   return rows;
 });
@@ -1116,6 +1198,7 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("recep
        VALUES (?, ?, 'clinic_visit', ?, 1, 'clinic.visit-opened', ?)`,
       [eventId, branchId, visitId, JSON.stringify(eventPayload)],
     );
+    await writeActivity(connection, request, "VISIT_CHECKED_IN", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ ...visit, patient, eventId });
   } catch (error) {
@@ -1178,6 +1261,7 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, ?, 'clinic.patient-updated', ?)",
       [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: { id: after.id, branchId, mrn: after.mrn, firstName, lastName, phone, address, doctor, version: nextVersion } })],
     );
+    await writeActivity(connection, request, "PATIENT_PROFILE_UPDATED", "patient", patient.id);
     await connection.commit();
     return { patient: after };
   } catch (error) {
@@ -1279,6 +1363,8 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, 1, 'clinic.patient-registered', ?)",
       [randomUUID(), branchId, patientId, JSON.stringify(patientEvent)],
     );
+    await writeActivity(connection, request, "PATIENT_REGISTERED", "patient", patientId);
+    await writeActivity(connection, request, "VISIT_REGISTERED", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ ...patient, ...visit, eventId });
   } catch (error) {
