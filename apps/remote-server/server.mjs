@@ -94,18 +94,21 @@ async function projectEvent(connection, event) {
   const payloadBranchId = text(payload?.branchId, 36);
   if (payloadBranchId && payloadBranchId !== branchId) return projectionError("Event payload branch does not match its envelope.");
   if (eventType === "clinic.patient-registered" && aggregateType === "clinic_patient") {
-    if (Number(payload.patient?.version) !== Number(aggregateVersion)) return projectionError("Patient event version does not match its envelope.");
+    if (payload.patient?.id !== aggregateId || (payload.patient?.branchId && payload.patient.branchId !== branchId)
+      || Number(payload.patient?.version) !== Number(aggregateVersion)) return projectionError("Patient identity, branch, or version does not match its event envelope.");
     return projectPatient(connection, branchId, payload.patient, aggregateVersion);
   }
   if (["clinic.patient-registered", "clinic.visit-opened"].includes(eventType) && aggregateType === "clinic_visit") {
     const visit = payload.visit;
+    const patientVersion = Number(payload.patient?.version ?? 1);
     const allowedStatuses = eventType === "clinic.visit-opened" ? ["WAITING_VITALS", "WAITING_DOCTOR"] : ["WAITING_VITALS"];
     if (!visit || visit.id !== aggregateId || visit.patientId !== payload.patient?.id || (visit.branchId && visit.branchId !== branchId)
+      || (payload.patient?.branchId && payload.patient.branchId !== branchId) || !Number.isSafeInteger(patientVersion) || patientVersion < 1
       || !text(visit.chartNumber, 40) || !validDateFilter(text(visit.visitDate, 10)) || !allowedStatuses.includes(text(visit.status, 40))
       || (visit.status === "WAITING_DOCTOR" && !text(visit.doctorToken, 40))) {
       return projectionError("Visit registration event is missing its patient, chart number, or valid date.");
     }
-    const patientResult = await projectPatient(connection, branchId, payload.patient, Number(payload.patient?.version ?? 1));
+    const patientResult = await projectPatient(connection, branchId, payload.patient, patientVersion);
     if (patientResult.status !== "APPLIED") return patientResult;
     await connection.execute(
       `INSERT INTO remote_clinic_visits
@@ -120,7 +123,10 @@ async function projectEvent(connection, event) {
     return { status: "APPLIED", error: null };
   }
   if (eventType === "clinic.patient-updated" && aggregateType === "clinic_patient") {
-    return projectPatient(connection, branchId, payload.patient, aggregateVersion);
+    const patientVersion = Number(payload.patient?.version ?? aggregateVersion);
+    if (payload.patient?.id !== aggregateId || (payload.patient?.branchId && payload.patient.branchId !== branchId)
+      || patientVersion !== Number(aggregateVersion)) return projectionError("Patient identity, branch, or version does not match its event envelope.");
+    return projectPatient(connection, branchId, payload.patient, patientVersion);
   }
   if (!["clinic.vitals-recorded", "clinic.consultation-saved", "clinic.pos-sale-confirmed"].includes(eventType) || aggregateType !== "clinic_visit") {
     return projectionError(`No remote read model is defined for ${eventType}.`);

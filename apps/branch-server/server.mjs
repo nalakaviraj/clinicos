@@ -1096,7 +1096,7 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
     );
     await connection.execute(
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_patient', ?, ?, 'clinic.patient-updated', ?)",
-      [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: { id: after.id, branchId, mrn: after.mrn, firstName, lastName, phone, address, doctor } })],
+      [randomUUID(), branchId, patient.id, nextVersion, JSON.stringify({ branchId, patient: { id: after.id, branchId, mrn: after.mrn, firstName, lastName, phone, address, doctor, version: nextVersion } })],
     );
     await connection.commit();
     return { patient: after };
