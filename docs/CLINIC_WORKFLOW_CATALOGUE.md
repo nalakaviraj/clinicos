@@ -134,7 +134,7 @@ This pass compared rendered input declarations with their server actions. HTML c
 | Consultation assessment | Diagnosis and plan are visible but not HTML-required in reviewed form block. | Action reads them as optional strings. | Clinical staff must decide minimum documentation for a completed consultation. |
 | Prescription items | UI supplies structured item data. | Parser truncates text lengths; invalid/nonpositive quantity and duration become null; unresolvable medicine IDs are filtered out; frequency is required for retained items. | Reject or visibly report dropped/altered items instead of silently changing an intended prescription. |
 | Custom dressing price | Price entered with prescription service item. | Server requires positive value up to Rs.1,000,000 with at most two decimal places; only one custom dressing line. | Test zero, excessive price, three decimals and duplicate dressing. |
-| Follow-up date | Optional date input; current form suggests a date for new consultation. | Action constructs `new Date(followUpAt)` without a dedicated date validation in the reviewed block. | Specify valid-date and past/future policy, then test direct submission. |
+| Follow-up date | Optional date input; current form suggests a date for new consultation. | API rejects non-calendar dates and malformed values; it does not impose a past/future rule. | Confirm past/future follow-up policy with clinical staff. |
 
 ### State-transition checks found
 

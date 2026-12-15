@@ -660,6 +660,7 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
   const tooLongField = Object.entries(clinicalFields).find(([key, value]) => value && value.length > fieldLimits[key]);
   if (tooLongField) return reply.code(400).send({ error: `${tooLongField[0]} exceeds the allowed length of ${fieldLimits[tooLongField[0]]} characters.` });
   const followUpDate = body.followUpDate ? String(body.followUpDate) : null;
+  if (followUpDate && !isCalendarDate(followUpDate)) return reply.code(400).send({ error: "Follow-up date must be a real calendar date in YYYY-MM-DD format." });
   const requiresPos = body.requiresPosConfirmation !== false && body.requiresPosConfirmation !== "false";
   const isFreeConsultation = body.isFreeConsultation === true || body.isFreeConsultation === "true";
   if (!isFreeConsultation && !requiresPos) return reply.code(400).send({ error: "A charged consultation must be sent to POS for billing confirmation." });
