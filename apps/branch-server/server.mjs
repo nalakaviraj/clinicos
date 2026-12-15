@@ -3,6 +3,9 @@ import cors from "@fastify/cors";
 import mysql from "mysql2/promise";
 import { createHash, randomBytes, randomUUID, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { readFile } from "node:fs/promises";
+import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const branchId = process.env.CLINICOS_BRANCH_ID;
 const mysqlUrl = process.env.CLINICOS_MYSQL_URL;
@@ -1241,6 +1244,44 @@ app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] 
 
 const address = process.env.CLINICOS_SERVER_HOST ?? "127.0.0.1";
 const port = Number(process.env.CLINICOS_SERVER_PORT ?? 3001);
+if (process.env.CLINICOS_SERVE_WEB === "true") {
+  const webRoot = resolve(fileURLToPath(new URL("../branch-web/dist/", import.meta.url)));
+  const contentTypes = {
+    ".css": "text/css; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".ico": "image/x-icon",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+  };
+  const serveWeb = async (request, reply) => {
+    const pathname = new URL(request.raw.url, "http://branch.local").pathname;
+    if (pathname.startsWith("/api/")) return reply.code(404).send({ error: "Not found" });
+    let relativePath;
+    try {
+      relativePath = decodeURIComponent(pathname).replace(/^\/+/, "");
+    } catch {
+      return reply.code(400).send({ error: "Invalid path" });
+    }
+    const candidate = resolve(webRoot, relativePath || "index.html");
+    const relativeCandidate = relative(webRoot, candidate);
+    if (relativeCandidate === ".." || relativeCandidate.startsWith(`..${sep}`) || isAbsolute(relativeCandidate)) {
+      return reply.code(400).send({ error: "Invalid path" });
+    }
+    try {
+      const body = await readFile(candidate);
+      return reply.type(contentTypes[extname(candidate)] ?? "application/octet-stream").send(body);
+    } catch (error) {
+      if (error.code !== "ENOENT" && error.code !== "EISDIR") throw error;
+      return reply.type("text/html; charset=utf-8").send(await readFile(resolve(webRoot, "index.html")));
+    }
+  };
+  app.get("/", serveWeb);
+  app.get("/*", serveWeb);
+}
 const remoteSyncTimer = setInterval(() => {
   void dispatchOutboxBatch().catch((error) => app.log.error({ err: error }, "Remote sync worker failed"));
 }, 10_000);

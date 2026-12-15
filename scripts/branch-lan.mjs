@@ -16,7 +16,7 @@ async function primaryLanAddress() {
     const address = socket.address().address;
     if (address && address !== "0.0.0.0" && !address.startsWith("127.")) return address;
   } catch {
-    // Fall back to the first usable private IPv4 address when no default route is configured.
+    // Fall back to a private address if no default route is configured.
   } finally {
     socket.close();
   }
@@ -30,10 +30,6 @@ async function primaryLanAddress() {
   if (!address) throw new Error("No LAN IPv4 address found. Connect this computer to the branch network and try again.");
   return address;
 }
-
-const lanAddress = await primaryLanAddress();
-const allowedOrigins = [`http://${lanAddress}:5173`, ...(process.env.CLINICOS_BRANCH_WEB_ORIGINS ?? "").split(",")]
-  .map((origin) => origin.trim()).filter(Boolean);
 
 function start(name, command, args, env) {
   const child = spawn(command, args, {
@@ -90,26 +86,40 @@ async function waitFor(url, label, timeoutMs = 120_000) {
   throw new Error(`Timed out waiting for ${label} at ${url}. Check its startup logs and branch configuration.`);
 }
 
+async function buildWeb() {
+  console.log("Building the branch interface...");
+  const build = spawn(npm, ["run", "build", "--workspace", "branch-web"], {
+    stdio: "inherit",
+    env: process.env,
+    shell: process.platform === "win32",
+  });
+  const code = await new Promise((resolve, reject) => {
+    build.once("error", reject);
+    build.once("exit", (status) => resolve(status ?? 1));
+  });
+  if (code !== 0) throw new Error("Branch interface build failed; the LAN preview was not started.");
+}
+
 process.on("SIGINT", () => void stop());
 process.on("SIGTERM", () => void stop());
 
-start("Branch API", npm, ["run", "branch:dev"], {
-  CLINICOS_SERVER_HOST: "0.0.0.0",
-  CLINICOS_BRANCH_WEB_ORIGINS: [...new Set(allowedOrigins)].join(","),
-});
-start("Branch UI", npm, ["run", "dev:lan"], {});
-
-console.log("\nStarting ClinicOS branch services; waiting for the local database and UI...");
 try {
+  await buildWeb();
+  const lanAddress = await primaryLanAddress();
+  start("Branch server", npm, ["run", "branch:dev"], {
+    CLINICOS_SERVER_HOST: "0.0.0.0",
+    CLINICOS_SERVE_WEB: "true",
+  });
+
+  console.log("\nStarting the ClinicOS branch server and waiting for the database and interface...");
   await Promise.all([
     waitFor("http://127.0.0.1:3001/api/health", "branch API"),
-    waitFor("http://127.0.0.1:5173/", "branch UI"),
+    waitFor("http://127.0.0.1:3001/", "branch interface"),
   ]);
-  console.log("\nClinicOS LAN development preview is ready");
-  console.log(`Branch UI:  http://${lanAddress}:5173`);
-  console.log(`Branch API: http://${lanAddress}:3001`);
-  console.log("Use these addresses only with synthetic development data. Press Ctrl+C to stop both services.\n");
+  console.log("\nClinicOS LAN preview is ready");
+  console.log(`Open from the branch computer or a LAN client: http://${lanAddress}:3001`);
+  console.log("API and interface share this address. Use synthetic development data only. Press Ctrl+C to stop.\n");
 } catch (error) {
-  console.error(error instanceof Error ? error.message : "Branch services failed to start.");
+  console.error(error instanceof Error ? error.message : "Branch server failed to start.");
   await stop(1);
 }
