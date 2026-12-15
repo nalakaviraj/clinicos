@@ -955,6 +955,54 @@ app.get("/api/vitals", async (request, reply) => {
   return rows;
 });
 
+app.get("/api/reports/patients", async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const today = todayInTimezone(await getBranchTimezone());
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid branch-local date range that is not in the future." });
+  }
+  const [rows] = await pool.execute(
+    `SELECT p.id AS patientId, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
+      p.assigned_doctor AS doctor,
+      (SELECT COUNT(*) FROM clinic_visits all_visits WHERE all_visits.patient_id = p.id AND all_visits.branch_id = p.branch_id) AS visitCount,
+      (SELECT MAX(all_visits.visit_date) FROM clinic_visits all_visits WHERE all_visits.patient_id = p.id AND all_visits.branch_id = p.branch_id) AS lastVisitDate
+     FROM clinic_patients p
+     WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone))) > 0)
+       AND ((? = '' AND ? = '') OR EXISTS (
+         SELECT 1 FROM clinic_visits filtered_visits WHERE filtered_visits.patient_id = p.id AND filtered_visits.branch_id = p.branch_id
+           AND (? = '' OR filtered_visits.visit_date >= ?) AND (? = '' OR filtered_visits.visit_date <= ?)
+       ))
+     ORDER BY lastVisitDate DESC, p.updated_at DESC LIMIT 200`,
+    [branchId, query, query, from, to, from, from, to, to],
+  );
+  return rows;
+});
+
+app.get("/api/reports/consultations", async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const today = todayInTimezone(await getBranchTimezone());
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid branch-local date range that is not in the future." });
+  }
+  const [rows] = await pool.execute(
+    `SELECT c.id AS consultationId, p.mrn, p.first_name AS firstName, p.last_name AS lastName,
+      v.chart_number AS chartNumber, v.visit_date AS visitDate, v.status, p.assigned_doctor AS doctor,
+      c.diagnosis, c.follow_up_date AS followUpDate, c.is_free_consultation AS isFreeConsultation
+     FROM clinic_consultations c
+     JOIN clinic_visits v ON v.id = c.visit_id AND v.branch_id = c.branch_id
+     JOIN clinic_patients p ON p.id = v.patient_id AND p.branch_id = v.branch_id
+     WHERE c.branch_id = ? AND (? = '' OR v.visit_date >= ?) AND (? = '' OR v.visit_date <= ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, v.chart_number, p.assigned_doctor, c.diagnosis))) > 0)
+     ORDER BY v.visit_date DESC, c.created_at DESC LIMIT 200`,
+    [branchId, from, from, to, to, query, query],
+  );
+  return rows;
+});
+
 app.get("/api/patients", async (request) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const [rows] = await pool.execute(
