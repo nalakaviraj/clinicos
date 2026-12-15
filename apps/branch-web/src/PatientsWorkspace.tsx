@@ -46,6 +46,25 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, onVis
     return () => { active = false; clearTimeout(timer) }
   }, [api, token, query])
 
+  useEffect(() => {
+    let active = true
+    let refreshing = false
+    const refresh = async () => {
+      if (refreshing) return
+      refreshing = true
+      try {
+        const response = await fetch(`${api}/api/patients?q=${encodeURIComponent(query)}`, {
+          headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
+        })
+        const result = await response.json()
+        if (response.ok && active && Array.isArray(result)) setPatients(result)
+      } catch { /* Keep the last branch data visible while this station reconnects. */ }
+      finally { refreshing = false }
+    }
+    const timer = window.setInterval(() => void refresh(), 5000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [api, token, query])
+
   async function openChart(patientId: string) {
     setChartBusy(true); setNotice('')
     try {

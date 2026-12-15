@@ -11,8 +11,9 @@ export default function PosHandoffWorkspace({ api, token, timezone, onSaleConfir
   const [busyVisit, setBusyVisit] = useState<string | null>(null)
   const [notice, setNotice] = useState('')
 
-  async function load(showRefresh = false) {
-    showRefresh ? setRefreshing(true) : setLoading(true)
+  async function load(showRefresh = false, silent = false) {
+    if (showRefresh) setRefreshing(true)
+    else if (!silent) setLoading(true)
     try {
       const response = await fetch(`${api}/api/pos/handoffs`, { headers: { Authorization: `Bearer ${token}` } })
       const result = await response.json()
@@ -20,10 +21,14 @@ export default function PosHandoffWorkspace({ api, token, timezone, onSaleConfir
       setHandoffs(result)
       setNotice('')
     } catch (error) { setNotice(error instanceof Error ? error.message : 'Billing queue could not be loaded.') }
-    finally { setLoading(false); setRefreshing(false) }
+    finally { if (!silent) setLoading(false); setRefreshing(false) }
   }
 
-  useEffect(() => { void load() }, [api, token])
+  useEffect(() => {
+    void load()
+    const timer = window.setInterval(() => void load(false, true), 5000)
+    return () => window.clearInterval(timer)
+  }, [api, token])
 
   async function confirmSale(event: FormEvent<HTMLFormElement>, visitId: string) {
     event.preventDefault()

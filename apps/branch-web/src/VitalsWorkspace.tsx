@@ -37,6 +37,26 @@ export default function VitalsWorkspace({ api, token, timezone, waitingCount }: 
     return () => { active = false; clearTimeout(timer) }
   }, [api, token, query, from, to])
 
+  useEffect(() => {
+    let active = true
+    let refreshing = false
+    const refresh = async () => {
+      if (refreshing) return
+      refreshing = true
+      const params = new URLSearchParams({ q: query, from, to })
+      try {
+        const response = await fetch(`${api}/api/vitals?${params}`, {
+          headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
+        })
+        const result = await response.json()
+        if (response.ok && active && Array.isArray(result)) setRecords(result)
+      } catch { /* Preserve the latest loaded measurements while the branch is unavailable. */ }
+      finally { refreshing = false }
+    }
+    const timer = window.setInterval(() => void refresh(), 5000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [api, token, query, from, to])
+
   return <section className="panel vitals-workspace">
     <div className="vitals-overview"><div className="vitals-summary queue-summary"><span>WAITING FOR VITALS</span><strong>{waitingCount}</strong><small>Visits ready for measurements</small></div><div className="vitals-summary"><span>RECORDED IN RANGE</span><strong>{records.length}{loading ? '…' : ''}</strong><small>Most recent 200 records</small></div></div>
     <div className="panel-top vitals-filters"><div><h3>Vitals history</h3><p>Measurements grouped by patient visit date.</p></div><div className="vitals-filter-controls"><input aria-label="Search vitals" placeholder="Search patient, MRN, visit…" value={query} onChange={event => setQuery(event.target.value)} /><label>From<input aria-label="From date" type="date" value={from} max={to || branchToday(timezone)} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="To date" type="date" value={to} min={from || undefined} max={branchToday(timezone)} onChange={event => setTo(event.target.value)} /></label></div></div>

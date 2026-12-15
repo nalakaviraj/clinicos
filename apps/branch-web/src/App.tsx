@@ -26,6 +26,25 @@ const stageClass: Record<Stage, string> = {
 function initials(name: string) { return name.split(' ').map(x => x[0]).join('').slice(0, 2).toUpperCase() }
 function dateInTimezone(timezone: string) { const parts = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()); const values = Object.fromEntries(parts.map(part => [part.type, part.value])); return `${values.year}-${values.month}-${values.day}` }
 function formatCalendarDate(value: string) { const [year, month, day] = value.slice(0, 10).split('-'); return `${day}/${month}/${year}` }
+function mapVisitRows(rows: Record<string, string | number | null>[], timezone: string): Patient[] {
+  const statuses: Record<string, Stage> = {
+    WAITING_VITALS: 'Waiting for vitals', WAITING_DOCTOR: 'Waiting for doctor',
+    AWAITING_POS: 'Awaiting POS', COMPLETED: 'Completed',
+  }
+  return rows.map(row => ({
+    id: String(row.visitId), name: `${row.firstName} ${row.lastName}`, mrn: String(row.mrn), phone: String(row.phone),
+    visit: String(row.chartNumber), stage: statuses[String(row.status)] ?? 'Waiting for vitals',
+    visitDate: String(row.visitDate),
+    vitals: row.heightCm === null ? null : {
+      heightCm: Number(row.heightCm), weightKg: Number(row.weightKg), bpSystolic: Number(row.bpSystolic),
+      bpDiastolic: Number(row.bpDiastolic), pulse: Number(row.pulse), temperatureF: Number(row.temperatureC) * 9 / 5 + 32,
+      spo2: Number(row.spo2), respiratoryRate: row.respiratoryRate === null ? null : Number(row.respiratoryRate),
+      bloodSugar: row.bloodSugar === null ? null : Number(row.bloodSugar), notes: row.vitalNotes == null ? null : String(row.vitalNotes),
+    },
+    doctor: String(row.doctor),
+    time: new Date(String(row.createdAt)).toLocaleTimeString('en-LK', { timeZone: timezone, hour: '2-digit', minute: '2-digit' }),
+  }))
+}
 function Icon({ name }: { name: string }) {
   const shapes: Record<string, string> = { Dashboard: '▦', 'Active chart': '◫', Patients: '♙', Vitals: '♥', Consultations: '✚', Billing: '▤', Reports: '▥', Settings: '⚙' }
   return <span className="nav-icon" aria-hidden="true">{shapes[name] ?? '•'}</span>
@@ -79,17 +98,7 @@ function App() {
         if (!Array.isArray(doctorRows)) throw new Error('Invalid doctor list response')
         if (!active) return
         setBranchName(branch.branchName); setBranchTimezone(branch.timezone); setDoctors(doctorRows)
-        const statuses: Record<string, Stage> = {
-          WAITING_VITALS: 'Waiting for vitals', WAITING_DOCTOR: 'Waiting for doctor',
-          AWAITING_POS: 'Awaiting POS', COMPLETED: 'Completed',
-        }
-        setPatients(visits.map((v: Record<string, string>) => ({
-          id: v.visitId, name: `${v.firstName} ${v.lastName}`, mrn: v.mrn, phone: v.phone,
-          visit: v.chartNumber, stage: statuses[v.status] ?? 'Waiting for vitals',
-          visitDate: v.visitDate,
-          vitals: v.heightCm === null ? null : { heightCm: Number(v.heightCm), weightKg: Number(v.weightKg), bpSystolic: Number(v.bpSystolic), bpDiastolic: Number(v.bpDiastolic), pulse: Number(v.pulse), temperatureF: Number(v.temperatureC) * 9 / 5 + 32, spo2: Number(v.spo2), respiratoryRate: v.respiratoryRate === null ? null : Number(v.respiratoryRate), bloodSugar: v.bloodSugar === null ? null : Number(v.bloodSugar), notes: v.vitalNotes ?? null },
-          doctor: v.doctor, time: new Date(v.createdAt).toLocaleTimeString('en-LK', { timeZone: branch.timezone, hour: '2-digit', minute: '2-digit' }),
-        })))
+        setPatients(mapVisitRows(visits, branch.timezone))
         setServerState('connected')
       } catch {
         if (active) setServerState('offline')
@@ -100,6 +109,37 @@ function App() {
     void loadBranchData()
     return () => { active = false }
   }, [authToken])
+
+  useEffect(() => {
+    if (!authToken || !authUser) return
+    let active = true
+    let refreshing = false
+    const refreshVisits = async () => {
+      if (refreshing) return
+      refreshing = true
+      try {
+        const response = await fetch(`${branchApi}/api/visits`, {
+          headers: { Authorization: `Bearer ${authToken}` }, signal: AbortSignal.timeout(5000),
+        })
+        if (response.status === 401) {
+          sessionStorage.removeItem('clinicos_session'); setAuthToken(''); setAuthUser(null)
+          return
+        }
+        if (!response.ok) throw new Error('Branch queue unavailable')
+        const rows = await response.json()
+        if (!Array.isArray(rows)) throw new Error('Invalid branch queue response')
+        if (!active) return
+        const latest = mapVisitRows(rows, branchTimezone)
+        setPatients(latest)
+        setSelected(current => current ? latest.find(visit => visit.id === current.id) ?? current : null)
+        setServerState('connected')
+      } catch {
+        if (active) setServerState('offline')
+      } finally { refreshing = false }
+    }
+    const timer = window.setInterval(() => void refreshVisits(), 5000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [authToken, authUser, branchTimezone])
 
   useEffect(() => {
     setFilter(view === 'Consultations' ? 'Waiting for doctor' : 'All visits')
