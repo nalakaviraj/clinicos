@@ -1053,10 +1053,10 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
   const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
   const phone = String(body.phone ?? "").replace(/[\s()-]/g, "");
   const address = String(body.address ?? "").trim();
-  const doctor = String(body.doctor ?? "").trim();
+  const doctorId = String(body.doctorId ?? "").trim();
   const identity = validatePatientIdentity(body, todayInTimezone(await getBranchTimezone()));
   const expectedVersion = Number(body.expectedVersion);
-  if (!identity.error && (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !doctor || doctor.length > 160 || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(expectedVersion) || expectedVersion < 1)) {
+  if (!identity.error && (!firstName || firstName.length > 100 || !lastName || lastName.length > 100 || !address || address.length > 500 || !uuidPattern.test(doctorId) || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(expectedVersion) || expectedVersion < 1)) {
     return reply.code(400).send({ error: "Enter valid patient details and the current record version." });
   }
   if (identity.error) return reply.code(400).send({ error: identity.error });
@@ -1073,6 +1073,12 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
       await connection.rollback();
       return reply.code(409).send({ error: "This patient record changed. Reload it before saving your update." });
     }
+    const [clinicians] = await connection.execute(
+      "SELECT full_name AS fullName FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin') LIMIT 1 FOR UPDATE",
+      [doctorId, branchId],
+    );
+    if (!clinicians[0]) { await connection.rollback(); return reply.code(409).send({ error: "Select an active doctor or administrator at this branch." }); }
+    const doctor = clinicians[0].fullName;
     const [duplicates] = await connection.execute(
       "SELECT id, mrn FROM clinic_patients WHERE branch_id = ? AND id <> ? AND ((first_name = ? AND last_name = ? AND phone = ?) OR (identity_type = ? AND identity_number = ?)) LIMIT 1",
       [branchId, patient.id, firstName, lastName, phone, identity.identityType, identity.identityNumber],
