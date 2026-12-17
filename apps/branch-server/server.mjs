@@ -828,7 +828,7 @@ app.post("/api/appointments", { preHandler: [requirePermission("appointments.man
     );
     if (!patients[0]) { await connection.rollback(); return reply.code(404).send({ error: "Patient was not found at this branch." }); }
     const [doctors] = await connection.execute(
-      "SELECT id FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin') FOR UPDATE",
+      "SELECT id, full_name AS fullName FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin') FOR UPDATE",
       [doctorId, branchId],
     );
     if (!doctors[0]) { await connection.rollback(); return reply.code(409).send({ error: "Choose an active doctor or administrator at this branch." }); }
@@ -851,7 +851,7 @@ app.post("/api/appointments", { preHandler: [requirePermission("appointments.man
         [randomUUID(), appointmentId, branchId, reminderChannel, patients[0].phone, `Appointment scheduled for ${startAt.toISOString()}.`],
       );
     }
-    const event = { appointmentId, branchId, patientId, doctorId, startAt: startAt.toISOString(), endAt: endAt.toISOString(), status: "BOOKED", reminderChannel };
+    const event = { appointmentId, branchId, patientId, doctorId, doctorName: doctors[0].fullName, startAt: startAt.toISOString(), endAt: endAt.toISOString(), status: "BOOKED", reminderChannel };
     await connection.execute(
       `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
        VALUES (?, ?, 'clinic_appointment', ?, 1, 'clinic.appointment-booked', ?)`,
@@ -1438,7 +1438,7 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("
     let appointment = null;
     if (appointmentId) {
       const [appointments] = await connection.execute(
-        "SELECT id, status, start_at AS startAt FROM clinic_appointments WHERE id = ? AND branch_id = ? AND patient_id = ? LIMIT 1 FOR UPDATE",
+        "SELECT id, status, start_at AS startAt, version FROM clinic_appointments WHERE id = ? AND branch_id = ? AND patient_id = ? LIMIT 1 FOR UPDATE",
         [appointmentId, branchId, patient.id],
       );
       appointment = appointments[0];
@@ -1470,7 +1470,7 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("
       [eventId, branchId, visitId, JSON.stringify(eventPayload)],
     );
     if (appointment) {
-      const appointmentVersion = 2;
+      const appointmentVersion = Number(appointment.version) + 1;
       await connection.execute("UPDATE clinic_appointments SET status = 'ARRIVED', visit_id = ?, version = ? WHERE id = ? AND branch_id = ?", [visitId, appointmentVersion, appointment.id, branchId]);
       await connection.execute(
         `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)

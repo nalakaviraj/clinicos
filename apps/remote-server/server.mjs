@@ -128,6 +128,55 @@ async function projectEvent(connection, event) {
       || patientVersion !== Number(aggregateVersion)) return projectionError("Patient identity, branch, or version does not match its event envelope.");
     return projectPatient(connection, branchId, payload.patient, patientVersion);
   }
+  if (eventType === "clinic.appointment-booked" && aggregateType === "clinic_appointment") {
+    const startAt = new Date(payload.startAt);
+    const endAt = new Date(payload.endAt);
+    if (payload.appointmentId !== aggregateId || payload.branchId !== branchId
+      || !uuidPattern.test(text(payload.patientId, 36)) || !uuidPattern.test(text(payload.doctorId, 36)) || !text(payload.doctorName, 160)
+      || !Number.isSafeInteger(Number(aggregateVersion)) || Number(aggregateVersion) !== 1
+      || Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime()) || endAt <= startAt
+      || payload.status !== "BOOKED" || !["SMS", "WHATSAPP"].includes(text(payload.reminderChannel, 20))) {
+      return projectionError("Appointment booking event is missing its branch, patient, doctor, schedule or valid initial status.");
+    }
+    await connection.execute(
+      `INSERT INTO remote_clinic_appointments
+       (branch_id, appointment_id, patient_id, doctor_id, doctor_name, start_at, end_at, status, reminder_channel, version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'BOOKED', ?, ?)
+       ON DUPLICATE KEY UPDATE appointment_id = appointment_id`,
+      [branchId, aggregateId, payload.patientId, payload.doctorId, text(payload.doctorName, 160), startAt, endAt, payload.reminderChannel, aggregateVersion],
+    );
+    return { status: "APPLIED", error: null };
+  }
+  if (eventType === "clinic.appointment-status-changed" && aggregateType === "clinic_appointment") {
+    const status = text(payload.status, 30);
+    const appointmentId = text(payload.appointmentId, 36);
+    const version = Number(payload.version);
+    if (appointmentId !== aggregateId || payload.branchId !== branchId
+      || !Number.isSafeInteger(version) || version !== Number(aggregateVersion)
+      || !["CONFIRMED", "ARRIVED", "CANCELLED", "COMPLETED", "NO_SHOW"].includes(status)) {
+      return projectionError("Appointment status event has an invalid identity, version or status.");
+    }
+    const [rows] = await connection.execute(
+      "SELECT status, version FROM remote_clinic_appointments WHERE branch_id = ? AND appointment_id = ? FOR UPDATE",
+      [branchId, appointmentId],
+    );
+    if (!rows[0]) return projectionError("Appointment must be booked before its status can be projected.");
+    if (Number(rows[0].version) >= version) return { status: "APPLIED", error: null };
+    const transitions = {
+      BOOKED: ["CONFIRMED", "ARRIVED", "CANCELLED", "NO_SHOW"],
+      CONFIRMED: ["ARRIVED", "CANCELLED", "NO_SHOW"],
+      ARRIVED: ["COMPLETED"],
+    };
+    if (!transitions[rows[0].status]?.includes(status)) return projectionError(`Appointment transition from ${rows[0].status} to ${status} is invalid.`);
+    const visitId = text(payload.visitId, 36);
+    if (visitId && !uuidPattern.test(visitId)) return projectionError("Appointment event contains an invalid linked visit ID.");
+    await connection.execute(
+      `UPDATE remote_clinic_appointments SET status = ?, visit_id = COALESCE(?, visit_id), version = ?
+       WHERE branch_id = ? AND appointment_id = ?`,
+      [status, visitId || null, version, branchId, appointmentId],
+    );
+    return { status: "APPLIED", error: null };
+  }
   if (!["clinic.vitals-recorded", "clinic.consultation-saved", "clinic.pos-sale-confirmed"].includes(eventType) || aggregateType !== "clinic_visit") {
     return projectionError(`No remote read model is defined for ${eventType}.`);
   }
@@ -322,6 +371,32 @@ app.get("/api/remote/visits", { preHandler: [requireRemoteAdmin] }, async (reque
        AND (? = '' OR v.chart_number LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ? OR p.phone LIKE ?)
      ORDER BY v.visit_date DESC, v.created_at DESC LIMIT ?`,
     [branchId, branchId, status, status, fromDate, fromDate, toDate, toDate, q, term, term, term, term, term, limit],
+  );
+  return rows;
+});
+
+app.get("/api/remote/appointments", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const branchId = String(request.query?.branchId ?? "").trim();
+  const q = text(String(request.query?.q ?? ""), 100);
+  const fromDate = text(String(request.query?.fromDate ?? ""), 10);
+  const toDate = text(String(request.query?.toDate ?? ""), 10);
+  const limit = Number(request.query?.limit ?? 100);
+  if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (!validDateFilter(fromDate) || !validDateFilter(toDate) || (fromDate && toDate && fromDate > toDate)) return reply.code(400).send({ error: "Date range is invalid. Use YYYY-MM-DD and ensure the start is on or before the end." });
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
+  const term = `%${q}%`;
+  const [rows] = await pool.execute(
+    `SELECT a.branch_id AS branchId, a.appointment_id AS appointmentId, a.patient_id AS patientId,
+       a.doctor_id AS doctorId, a.doctor_name AS doctorName, a.visit_id AS visitId, a.start_at AS startAt, a.end_at AS endAt,
+       a.status, a.reminder_channel AS reminderChannel, a.version,
+       p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, b.branch_name AS branchName
+     FROM remote_clinic_appointments a
+     JOIN remote_clinic_branches b ON b.branch_id = a.branch_id
+     LEFT JOIN remote_clinic_patients p ON p.branch_id = a.branch_id AND p.patient_id = a.patient_id
+     WHERE (? = '' OR a.branch_id = ?) AND (? = '' OR DATE(a.start_at) >= ?) AND (? = '' OR DATE(a.start_at) <= ?)
+       AND (? = '' OR a.appointment_id LIKE ? OR a.patient_id LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)
+     ORDER BY a.start_at DESC LIMIT ?`,
+    [branchId, branchId, fromDate, fromDate, toDate, toDate, q, term, term, term, term, term, limit],
   );
   return rows;
 });

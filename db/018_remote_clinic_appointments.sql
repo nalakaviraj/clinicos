@@ -1,0 +1,20 @@
+CREATE TABLE remote_clinic_appointments (
+  branch_id CHAR(36) NOT NULL,
+  appointment_id CHAR(36) NOT NULL,
+  patient_id CHAR(36) NOT NULL,
+  doctor_id CHAR(36) NOT NULL,
+  doctor_name VARCHAR(160) NOT NULL,
+  visit_id CHAR(36) NULL,
+  start_at DATETIME(3) NOT NULL,
+  end_at DATETIME(3) NOT NULL,
+  status VARCHAR(30) NOT NULL,
+  reminder_channel VARCHAR(20) NOT NULL,
+  version BIGINT UNSIGNED NOT NULL,
+  created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (branch_id, appointment_id),
+  KEY ix_remote_appointment_schedule (branch_id, start_at, status),
+  KEY ix_remote_appointment_patient (branch_id, patient_id, start_at),
+  KEY ix_remote_appointment_doctor (branch_id, doctor_id, start_at),
+  CONSTRAINT fk_remote_appointment_branch FOREIGN KEY (branch_id) REFERENCES remote_clinic_branches(branch_id)
+);
