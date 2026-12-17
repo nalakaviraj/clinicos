@@ -46,7 +46,7 @@ const definitions: Record<ReportKind, { endpoint: string; columns: { label: stri
   ] },
 }
 
-export default function ReportsWorkspace({ api, token, timezone, role }: { api: string; token: string; timezone: string; role: 'receptionist' | 'doctor' | 'admin' }) {
+export default function ReportsWorkspace({ api, token, timezone, role, permissions }: { api: string; token: string; timezone: string; role: 'receptionist' | 'doctor' | 'admin'; permissions: Record<string, boolean> }) {
   const today = branchToday(timezone)
   const [kind, setKind] = useState<ReportKind>('Patients')
   const [query, setQuery] = useState('')
@@ -84,7 +84,14 @@ export default function ReportsWorkspace({ api, token, timezone, role }: { api: 
   }
 
   const reportColumns = definitions[kind].columns
-  const availableKinds: ReportKind[] = role === 'admin' ? ['Patients', 'Consultations', 'Vitals', 'Activity log'] : ['Patients', 'Consultations', 'Vitals']
+  const availableKinds: ReportKind[] = [
+    ...(permissions['reports.patients'] ? ['Patients' as const] : []),
+    ...(permissions['reports.consultations'] ? ['Consultations' as const] : []),
+    ...(permissions['reports.vitals'] ? ['Vitals' as const] : []),
+    ...(role === 'admin' ? ['Activity log' as const] : []),
+  ]
+  const availableKindsKey = availableKinds.join('|')
+  useEffect(() => { if (!availableKinds.includes(kind) && availableKinds.length) setKind(availableKinds[0]) }, [availableKindsKey, kind])
   return <section className="panel reports-workspace">
     <div className="report-tabs" role="tablist" aria-label="Report type">{availableKinds.map(item => <button key={item} className={kind === item ? 'selected' : ''} role="tab" aria-selected={kind === item} onClick={() => setKind(item)}>{item}</button>)}</div>
     <div className="panel-top report-filters"><div><h3>{kind} report</h3><p>{kind === 'Patients' ? 'Patients with visits in the selected date range.' : kind === 'Activity log' ? 'Successful branch changes. Clinical note values are excluded.' : `Branch ${kind.toLowerCase()} recorded within the selected visit dates.`} Latest 200 rows.</p></div><div className="report-controls"><input aria-label="Search report" placeholder={kind === 'Activity log' ? 'Search staff, action, record…' : 'Search name, MRN, visit…'} value={query} onChange={event => setQuery(event.target.value)} /><label>From<input aria-label="Report from date" type="date" value={from} max={to || today} onChange={event => setFrom(event.target.value)} /></label><label>To<input aria-label="Report to date" type="date" value={to} min={from || undefined} max={today} onChange={event => setTo(event.target.value)} /></label><button className="secondary" type="button" onClick={exportCsv} disabled={!rows.length}>Export CSV</button></div></div>

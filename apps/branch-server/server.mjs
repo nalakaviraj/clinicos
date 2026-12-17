@@ -333,14 +333,66 @@ const requireRoles = (...roles) => async (request, reply) => {
   if (!roles.includes(request.auth?.role)) return reply.code(403).send({ error: "You do not have permission to do this." });
 };
 
+const configurablePermissions = [
+  { key: "visits.view", label: "View active visits and dashboard" },
+  { key: "patients.view", label: "View patient records" },
+  { key: "patients.manage", label: "Register and update patients" },
+  { key: "visits.checkin", label: "Check in existing patients" },
+  { key: "vitals.view", label: "View Vitals records" },
+  { key: "vitals.record", label: "Record Vitals" },
+  { key: "consultations.view", label: "View doctor queue and consultation reports" },
+  { key: "consultations.save", label: "Save consultations and prescriptions" },
+  { key: "billing.view", label: "View Clinic billing handoffs" },
+  { key: "billing.confirm", label: "Confirm POS sale handoffs" },
+  { key: "reports.patients", label: "View patient reports" },
+  { key: "reports.consultations", label: "View consultation reports" },
+  { key: "reports.vitals", label: "View Vitals reports" },
+];
+const permissionKeys = new Set(configurablePermissions.map((permission) => permission.key));
+const rolePermissionDefaults = {
+  receptionist: {
+    "visits.view": true,
+    "patients.view": true, "patients.manage": true, "visits.checkin": true,
+    "vitals.view": true, "vitals.record": true,
+    "consultations.view": false, "consultations.save": false,
+    "billing.view": true, "billing.confirm": true,
+    "reports.patients": true, "reports.consultations": false, "reports.vitals": true,
+  },
+  doctor: {
+    "visits.view": true,
+    "patients.view": true, "patients.manage": false, "visits.checkin": false,
+    "vitals.view": true, "vitals.record": true,
+    "consultations.view": true, "consultations.save": true,
+    "billing.view": false, "billing.confirm": false,
+    "reports.patients": true, "reports.consultations": true, "reports.vitals": true,
+  },
+};
+
+async function effectivePermissions(role) {
+  const defaults = role === "admin"
+    ? Object.fromEntries(configurablePermissions.map(({ key }) => [key, true]))
+    : { ...(rolePermissionDefaults[role] ?? {}) };
+  if (role === "admin") return defaults;
+  const [rows] = await pool.execute("SELECT permission_key AS permissionKey, enabled FROM clinic_role_permissions WHERE branch_id = ? AND role = ?", [branchId, role]);
+  for (const row of rows) if (permissionKeys.has(row.permissionKey)) defaults[row.permissionKey] = Boolean(row.enabled);
+  return defaults;
+}
+
+const requirePermission = (permissionKey) => async (request, reply) => {
+  if (request.auth?.role === "admin") return;
+  const permissions = await effectivePermissions(request.auth?.role);
+  if (permissions[permissionKey] !== true) return reply.code(403).send({ error: "Your account group does not have permission to do this." });
+};
+
 const requirePosOrStaff = async (request, reply) => {
-  if (request.posCallback || ["receptionist", "admin"].includes(request.auth?.role)) return;
+  if (request.posCallback || request.auth?.role === "admin") return;
+  if (request.auth?.role === "receptionist" && (await effectivePermissions("receptionist"))["billing.confirm"] === true) return;
   return reply.code(403).send({ error: "A POS callback token or authorized branch staff account is required." });
 };
 
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
 
-app.get("/api/clinic/doctors", async () => {
+app.get("/api/clinic/doctors", { preHandler: [requirePermission("patients.manage")] }, async () => {
   const [rows] = await pool.execute(
     `SELECT id, full_name AS fullName FROM clinic_users
      WHERE branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin')
@@ -382,6 +434,8 @@ app.post("/api/auth/login", async (request, reply) => {
 });
 
 app.get("/api/auth/me", async (request) => ({ user: request.auth }));
+
+app.get("/api/auth/permissions", async (request) => ({ permissions: await effectivePermissions(request.auth.role) }));
 
 app.get("/api/branch", async () => {
   const [rows] = await pool.execute("SELECT branch_id AS branchId, branch_name AS branchName, timezone FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
@@ -451,6 +505,45 @@ app.patch("/api/auth/users/:userId", { preHandler: [requireRoles("admin")] }, as
   return { id: request.params.userId, updated: true };
 });
 
+app.get("/api/settings/permissions", { preHandler: [requireRoles("admin")] }, async () => {
+  const groups = await Promise.all(["receptionist", "doctor"].map(async (role) => ({
+    role,
+    permissions: await effectivePermissions(role),
+  })));
+  return { definitions: configurablePermissions, groups, adminFixed: true };
+});
+
+app.patch("/api/settings/permissions", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const role = String(request.body?.role ?? "");
+  const changes = request.body?.permissions;
+  if (!["receptionist", "doctor"].includes(role) || !changes || typeof changes !== "object" || Array.isArray(changes)) {
+    return reply.code(400).send({ error: "Choose the receptionist or doctor group and provide permission settings." });
+  }
+  const entries = Object.entries(changes);
+  if (!entries.length || entries.some(([key, enabled]) => !permissionKeys.has(key) || typeof enabled !== "boolean")) {
+    return reply.code(400).send({ error: "Permission settings contain an unknown permission or invalid value." });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    for (const [key, enabled] of entries) {
+      await connection.execute(
+        `INSERT INTO clinic_role_permissions (branch_id, role, permission_key, enabled, updated_by)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), updated_by = VALUES(updated_by)`,
+        [branchId, role, key, enabled, request.auth.id],
+      );
+    }
+    await writeActivity(connection, request, "ROLE_PERMISSIONS_UPDATED", "role_permission");
+    await connection.commit();
+    return { role, permissions: await effectivePermissions(role) };
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Role permissions update failed");
+    return reply.code(500).send({ error: "Group permissions could not be saved." });
+  } finally { connection.release(); }
+});
+
 app.get("/api/settings/branch", { preHandler: [requireRoles("admin")] }, async () => {
   const [rows] = await pool.execute("SELECT branch_id AS branchId, branch_name AS branchName, timezone FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
   return rows[0] ?? { branchId, branchName: process.env.CLINICOS_BRANCH_NAME ?? "Branch", timezone: process.env.CLINICOS_TIMEZONE ?? "Asia/Colombo" };
@@ -486,7 +579,7 @@ function medicineBillingConfig() {
   }
 }
 
-app.get("/api/medicines", { preHandler: [requireRoles("doctor", "admin")] }, async (request, reply) => {
+app.get("/api/medicines", { preHandler: [requirePermission("consultations.save")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim();
   if (query.length > 100) return reply.code(400).send({ error: "Medicine search must be 100 characters or fewer." });
   const escaped = query.replace(/[\\%_]/g, "\\$&");
@@ -616,7 +709,7 @@ app.post("/api/settings/remote-sync/retry-blocked", { preHandler: [requireRoles(
   return { retried: result.affectedRows };
 });
 
-app.get("/api/visits", async (request, reply) => {
+app.get("/api/visits", { preHandler: [requirePermission("visits.view")] }, async (request, reply) => {
   const visitDate = String(request.query?.visitDate ?? "").trim();
   if (visitDate && (!isCalendarDate(visitDate) || visitDate > todayInTimezone(await getBranchTimezone()))) {
     return reply.code(400).send({ error: "Visit filter date must be a valid branch-local date that is not in the future." });
@@ -639,7 +732,7 @@ app.get("/api/visits", async (request, reply) => {
   return rows;
 });
 
-app.get("/api/dashboard/summary", async (request, reply) => {
+app.get("/api/dashboard/summary", { preHandler: [requirePermission("visits.view")] }, async (request, reply) => {
   const timezone = await getBranchTimezone();
   const visitDate = String(request.query?.visitDate ?? todayInTimezone(timezone)).trim();
   if (!isCalendarDate(visitDate) || visitDate > todayInTimezone(timezone)) {
@@ -663,7 +756,7 @@ app.get("/api/dashboard/summary", async (request, reply) => {
   };
 });
 
-app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionist", "doctor", "admin")] }, async (request, reply) => {
+app.post("/api/visits/:visitId/vitals", { preHandler: [requirePermission("vitals.record")] }, async (request, reply) => {
   const body = request.body ?? {};
   const positive = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
   const integer = (value) => Number.isInteger(Number(value)) && Number(value) > 0;
@@ -736,7 +829,7 @@ app.post("/api/visits/:visitId/vitals", { preHandler: [requireRoles("receptionis
   }
 });
 
-app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("doctor", "admin")] }, async (request, reply) => {
+app.post("/api/visits/:visitId/consultation", { preHandler: [requirePermission("consultations.save")] }, async (request, reply) => {
   const body = request.body ?? {};
   const text = (key) => String(body[key] ?? "").trim() || null;
   const clinicalFields = {
@@ -908,7 +1001,7 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requireRoles("docto
 });
 
 // POS reads this queue to create its own sale; no POS tables live in the Clinic schema.
-app.get("/api/pos/handoffs", { preHandler: [requireRoles("receptionist", "admin")] }, async () => {
+app.get("/api/pos/handoffs", { preHandler: [requirePermission("billing.view")] }, async () => {
   const [handoffs] = await pool.execute(
     `SELECT v.id AS visitId, v.branch_id AS branchId, v.chart_number AS chartNumber,
       p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
@@ -988,7 +1081,7 @@ app.post("/api/visits/:visitId/pos-sale", { preHandler: [requirePosOrStaff] }, a
   }
 });
 
-app.get("/api/vitals", async (request, reply) => {
+app.get("/api/vitals", { preHandler: [requirePermission("vitals.view")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const from = String(request.query?.from ?? "").trim();
   const to = String(request.query?.to ?? "").trim();
@@ -1037,7 +1130,7 @@ app.get("/api/reports/activity", { preHandler: [requireRoles("admin")] }, async 
   return rows;
 });
 
-app.get("/api/reports/patients", async (request, reply) => {
+app.get("/api/reports/patients", { preHandler: [requirePermission("reports.patients")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const from = String(request.query?.from ?? "").trim();
   const to = String(request.query?.to ?? "").trim();
@@ -1062,7 +1155,7 @@ app.get("/api/reports/patients", async (request, reply) => {
   return rows;
 });
 
-app.get("/api/reports/consultations", async (request, reply) => {
+app.get("/api/reports/consultations", { preHandler: [requirePermission("reports.consultations")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const from = String(request.query?.from ?? "").trim();
   const to = String(request.query?.to ?? "").trim();
@@ -1085,7 +1178,7 @@ app.get("/api/reports/consultations", async (request, reply) => {
   return rows;
 });
 
-app.get("/api/patients", async (request) => {
+app.get("/api/patients", { preHandler: [requirePermission("patients.view")] }, async (request) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const [rows] = await pool.execute(
     `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
@@ -1101,7 +1194,7 @@ app.get("/api/patients", async (request) => {
   return rows;
 });
 
-app.get("/api/patients/:patientId/chart", async (request, reply) => {
+app.get("/api/patients/:patientId/chart", { preHandler: [requirePermission("patients.view")] }, async (request, reply) => {
   const [patients] = await pool.execute(
     `SELECT id, branch_id AS branchId, mrn, first_name AS firstName, last_name AS lastName,
       phone, address, assigned_doctor AS doctor, identity_type AS identityType, identity_number AS identityNumber,
@@ -1147,7 +1240,7 @@ app.get("/api/patients/:patientId/chart", async (request, reply) => {
   return { patient: patients[0], visits: visits.map((visit) => ({ ...visit, prescriptionItems: prescriptionMap.get(visit.consultationId) ?? [] })) };
 });
 
-app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
+app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("visits.checkin")] }, async (request, reply) => {
   const timezone = await getBranchTimezone();
   const today = todayInTimezone(timezone);
   const visitDate = String(request.body?.visitDate ?? today).trim();
@@ -1210,7 +1303,7 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requireRoles("recep
   }
 });
 
-app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
+app.patch("/api/patients/:patientId", { preHandler: [requirePermission("patients.manage")] }, async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
   const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
@@ -1271,7 +1364,7 @@ app.patch("/api/patients/:patientId", { preHandler: [requireRoles("receptionist"
   } finally { connection.release(); }
 });
 
-app.post("/api/patients", { preHandler: [requireRoles("receptionist", "admin")] }, async (request, reply) => {
+app.post("/api/patients", { preHandler: [requirePermission("patients.manage")] }, async (request, reply) => {
   const body = request.body ?? {};
   const firstName = String(body.firstName ?? "").trim().replace(/\s+/g, " ");
   const lastName = String(body.lastName ?? "").trim().replace(/\s+/g, " ");
