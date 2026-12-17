@@ -74,6 +74,12 @@ function todayInTimezone(timezone) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
+function calendarDateInTimezone(date, timezone) {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
 function branchLocalMidnightUtc(value, timezone) {
   const [year, month, day] = value.split("-").map(Number);
   const target = Date.UTC(year, month - 1, day);
@@ -334,6 +340,8 @@ const requireRoles = (...roles) => async (request, reply) => {
 };
 
 const configurablePermissions = [
+  { key: "appointments.view", label: "View appointment schedule" },
+  { key: "appointments.manage", label: "Book and manage appointments" },
   { key: "visits.view", label: "View active visits and dashboard" },
   { key: "patients.view", label: "View patient records" },
   { key: "patients.manage", label: "Register and update patients" },
@@ -351,6 +359,7 @@ const configurablePermissions = [
 const permissionKeys = new Set(configurablePermissions.map((permission) => permission.key));
 const rolePermissionDefaults = {
   receptionist: {
+    "appointments.view": true, "appointments.manage": true,
     "visits.view": true,
     "patients.view": true, "patients.manage": true, "visits.checkin": true,
     "vitals.view": true, "vitals.record": true,
@@ -359,6 +368,7 @@ const rolePermissionDefaults = {
     "reports.patients": true, "reports.consultations": false, "reports.vitals": true,
   },
   doctor: {
+    "appointments.view": true, "appointments.manage": false,
     "visits.view": true,
     "patients.view": true, "patients.manage": false, "visits.checkin": false,
     "vitals.view": true, "vitals.record": true,
@@ -384,6 +394,14 @@ const requirePermission = (permissionKey) => async (request, reply) => {
   if (permissions[permissionKey] !== true) return reply.code(403).send({ error: "Your account group does not have permission to do this." });
 };
 
+const requireAnyPermission = (...permissionKeys) => async (request, reply) => {
+  if (request.auth?.role === "admin") return;
+  const permissions = await effectivePermissions(request.auth?.role);
+  if (!permissionKeys.some((permissionKey) => permissions[permissionKey] === true)) {
+    return reply.code(403).send({ error: "Your account group does not have permission to do this." });
+  }
+};
+
 const requirePosOrStaff = async (request, reply) => {
   if (request.posCallback || request.auth?.role === "admin") return;
   if (request.auth?.role === "receptionist" && (await effectivePermissions("receptionist"))["billing.confirm"] === true) return;
@@ -392,7 +410,7 @@ const requirePosOrStaff = async (request, reply) => {
 
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
 
-app.get("/api/clinic/doctors", { preHandler: [requirePermission("patients.manage")] }, async () => {
+app.get("/api/clinic/doctors", { preHandler: [requireAnyPermission("patients.manage", "appointments.manage")] }, async () => {
   const [rows] = await pool.execute(
     `SELECT id, full_name AS fullName FROM clinic_users
      WHERE branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin')
@@ -756,6 +774,137 @@ app.get("/api/dashboard/summary", { preHandler: [requirePermission("visits.view"
   };
 });
 
+app.get("/api/appointments", { preHandler: [requirePermission("appointments.view")] }, async (request, reply) => {
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  const date = String(request.query?.date ?? today).trim();
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  if (!isCalendarDate(date)) return reply.code(400).send({ error: "Choose a valid appointment date." });
+  const start = branchLocalMidnightUtc(date, timezone);
+  const end = branchLocalMidnightUtc(nextCalendarDate(date), timezone);
+  const todayEnd = branchLocalMidnightUtc(nextCalendarDate(today), timezone);
+  const [appointments] = await pool.execute(
+    `SELECT a.id AS appointmentId, a.patient_id AS patientId, a.doctor_id AS doctorId, a.visit_id AS visitId,
+      a.start_at AS startAt, a.end_at AS endAt, a.status, a.reminder_channel AS reminderChannel,
+      a.notes, a.version, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone,
+      u.full_name AS doctor, r.status AS reminderStatus
+     FROM clinic_appointments a
+     JOIN clinic_patients p ON p.id = a.patient_id AND p.branch_id = a.branch_id
+     JOIN clinic_users u ON u.id = a.doctor_id AND u.branch_id = a.branch_id
+     LEFT JOIN clinic_appointment_reminders r ON r.appointment_id = a.id
+     WHERE a.branch_id = ? AND a.start_at >= ? AND a.start_at < ?
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, u.full_name, a.notes))) > 0)
+     ORDER BY a.start_at ASC LIMIT 300`,
+    [branchId, start, end, query, query],
+  );
+  const [counts] = await pool.execute(
+    `SELECT SUM(start_at >= ? AND start_at < ?) AS todayCount,
+      SUM(start_at >= ? AND status IN ('BOOKED', 'CONFIRMED')) AS upcomingCount
+     FROM clinic_appointments WHERE branch_id = ? AND status <> 'CANCELLED'`,
+    [branchLocalMidnightUtc(today, timezone), todayEnd, todayEnd, branchId],
+  );
+  return { appointments, todayCount: Number(counts[0]?.todayCount ?? 0), upcomingCount: Number(counts[0]?.upcomingCount ?? 0), date };
+});
+
+app.post("/api/appointments", { preHandler: [requirePermission("appointments.manage")] }, async (request, reply) => {
+  const patientId = String(request.body?.patientId ?? "");
+  const doctorId = String(request.body?.doctorId ?? "");
+  const startAt = new Date(String(request.body?.startAt ?? ""));
+  const endAt = new Date(String(request.body?.endAt ?? ""));
+  const notes = String(request.body?.notes ?? "").trim() || null;
+  const reminderChannel = String(request.body?.reminderChannel ?? "SMS");
+  const now = Date.now();
+  const duration = endAt.getTime() - startAt.getTime();
+  if (!uuidPattern.test(patientId) || !uuidPattern.test(doctorId) || Number.isNaN(startAt.getTime()) || Number.isNaN(endAt.getTime()) || startAt.getTime() < now - 60_000 || duration < 5 * 60_000 || duration > 8 * 60 * 60_000 || notes && notes.length > 2000 || !["SMS", "WHATSAPP"].includes(reminderChannel)) {
+    return reply.code(400).send({ error: "Enter a future appointment time, an end time at least five minutes later, a valid patient and doctor, and a supported reminder channel." });
+  }
+  const connection = await pool.getConnection();
+  const appointmentId = randomUUID();
+  try {
+    await connection.beginTransaction();
+    const [patients] = await connection.execute(
+      "SELECT id, phone FROM clinic_patients WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [patientId, branchId],
+    );
+    if (!patients[0]) { await connection.rollback(); return reply.code(404).send({ error: "Patient was not found at this branch." }); }
+    const [doctors] = await connection.execute(
+      "SELECT id FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE AND role IN ('doctor', 'admin') FOR UPDATE",
+      [doctorId, branchId],
+    );
+    if (!doctors[0]) { await connection.rollback(); return reply.code(409).send({ error: "Choose an active doctor or administrator at this branch." }); }
+    const [overlaps] = await connection.execute(
+      `SELECT id FROM clinic_appointments
+       WHERE branch_id = ? AND status IN ('BOOKED', 'CONFIRMED')
+         AND start_at < ? AND end_at > ? AND (doctor_id = ? OR patient_id = ?) LIMIT 1 FOR UPDATE`,
+      [branchId, endAt, startAt, doctorId, patientId],
+    );
+    if (overlaps[0]) { await connection.rollback(); return reply.code(409).send({ error: "This patient or doctor already has an appointment during that time." }); }
+    await connection.execute(
+      `INSERT INTO clinic_appointments (id, branch_id, patient_id, doctor_id, start_at, end_at, reminder_channel, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [appointmentId, branchId, patientId, doctorId, startAt, endAt, reminderChannel, notes],
+    );
+    if (patients[0].phone) {
+      await connection.execute(
+        `INSERT INTO clinic_appointment_reminders (id, appointment_id, branch_id, channel, recipient, message)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        [randomUUID(), appointmentId, branchId, reminderChannel, patients[0].phone, `Appointment scheduled for ${startAt.toISOString()}.`],
+      );
+    }
+    const event = { appointmentId, branchId, patientId, doctorId, startAt: startAt.toISOString(), endAt: endAt.toISOString(), status: "BOOKED", reminderChannel };
+    await connection.execute(
+      `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+       VALUES (?, ?, 'clinic_appointment', ?, 1, 'clinic.appointment-booked', ?)`,
+      [randomUUID(), branchId, appointmentId, JSON.stringify(event)],
+    );
+    await writeActivity(connection, request, "APPOINTMENT_BOOKED", "appointment", appointmentId);
+    await connection.commit();
+    return reply.code(201).send({ appointmentId, patientId, doctorId, startAt: startAt.toISOString(), endAt: endAt.toISOString(), status: "BOOKED", reminderStatus: patients[0].phone ? "PENDING" : null });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Appointment booking failed");
+    return reply.code(500).send({ error: "Appointment could not be saved." });
+  } finally { connection.release(); }
+});
+
+app.patch("/api/appointments/:appointmentId/status", { preHandler: [requirePermission("appointments.manage")] }, async (request, reply) => {
+  const status = String(request.body?.status ?? "");
+  if (!["CONFIRMED", "CANCELLED", "NO_SHOW"].includes(status)) return reply.code(400).send({ error: "Choose Confirmed, Cancelled, or No show." });
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT id, patient_id AS patientId, status, start_at AS startAt, version FROM clinic_appointments WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [request.params.appointmentId, branchId],
+    );
+    const appointment = rows[0];
+    if (!appointment) { await connection.rollback(); return reply.code(404).send({ error: "Appointment was not found at this branch." }); }
+    const allowed = appointment.status === "BOOKED" && ["CONFIRMED", "CANCELLED", "NO_SHOW"].includes(status)
+      || appointment.status === "CONFIRMED" && ["CANCELLED", "NO_SHOW"].includes(status);
+    if (!allowed) { await connection.rollback(); return reply.code(409).send({ error: "This appointment can no longer move to that status." }); }
+    if (status === "NO_SHOW" && new Date(appointment.startAt).getTime() > Date.now()) {
+      await connection.rollback();
+      return reply.code(409).send({ error: "An appointment can be marked no-show only after its scheduled start time." });
+    }
+    const version = Number(appointment.version) + 1;
+    await connection.execute("UPDATE clinic_appointments SET status = ?, version = ? WHERE id = ? AND branch_id = ?", [status, version, appointment.id, branchId]);
+    if (status === "CANCELLED") await connection.execute("UPDATE clinic_appointment_reminders SET status = 'CANCELLED' WHERE appointment_id = ? AND status = 'PENDING'", [appointment.id]);
+    const event = { appointmentId: appointment.id, branchId, patientId: appointment.patientId, status, version };
+    await connection.execute(
+      `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+       VALUES (?, ?, 'clinic_appointment', ?, ?, 'clinic.appointment-status-changed', ?)`,
+      [randomUUID(), branchId, appointment.id, version, JSON.stringify(event)],
+    );
+    await writeActivity(connection, request, `APPOINTMENT_${status}`, "appointment", appointment.id);
+    await connection.commit();
+    return { appointmentId: appointment.id, status, version };
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Appointment status update failed");
+    return reply.code(500).send({ error: "Appointment status could not be updated." });
+  } finally { connection.release(); }
+});
+
 app.post("/api/visits/:visitId/vitals", { preHandler: [requirePermission("vitals.record")] }, async (request, reply) => {
   const body = request.body ?? {};
   const positive = (value) => Number.isFinite(Number(value)) && Number(value) > 0;
@@ -988,6 +1137,21 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requirePermission("
       "INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload) VALUES (?, ?, 'clinic_visit', ?, ?, 'clinic.consultation-saved', ?)",
       [randomUUID(), branchId, visitId, nextVersion, JSON.stringify(event)],
     );
+    const [linkedAppointments] = await connection.execute(
+      "SELECT id, version FROM clinic_appointments WHERE visit_id = ? AND branch_id = ? AND status = 'ARRIVED' LIMIT 1 FOR UPDATE",
+      [visitId, branchId],
+    );
+    if (linkedAppointments[0]) {
+      const appointment = linkedAppointments[0];
+      const appointmentVersion = Number(appointment.version) + 1;
+      await connection.execute("UPDATE clinic_appointments SET status = 'COMPLETED', version = ? WHERE id = ? AND branch_id = ?", [appointmentVersion, appointment.id, branchId]);
+      await connection.execute(
+        `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+         VALUES (?, ?, 'clinic_appointment', ?, ?, 'clinic.appointment-status-changed', ?)`,
+        [randomUUID(), branchId, appointment.id, appointmentVersion, JSON.stringify({ appointmentId: appointment.id, branchId, status: "COMPLETED", version: appointmentVersion })],
+      );
+      await writeActivity(connection, request, "APPOINTMENT_COMPLETED", "appointment", appointment.id);
+    }
     await writeActivity(connection, request, "CONSULTATION_SAVED", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ consultationId, visitId, status, version: nextVersion });
@@ -1178,7 +1342,7 @@ app.get("/api/reports/consultations", { preHandler: [requirePermission("reports.
   return rows;
 });
 
-app.get("/api/patients", { preHandler: [requirePermission("patients.view")] }, async (request) => {
+app.get("/api/patients", { preHandler: [requireAnyPermission("patients.view", "appointments.manage")] }, async (request) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const [rows] = await pool.execute(
     `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
@@ -1245,6 +1409,8 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("
   const today = todayInTimezone(timezone);
   const visitDate = String(request.body?.visitDate ?? today).trim();
   const skipVitals = request.body?.skipVitals === true;
+  const appointmentId = String(request.body?.appointmentId ?? "").trim();
+  if (appointmentId && !uuidPattern.test(appointmentId)) return reply.code(400).send({ error: "Appointment ID is invalid." });
   if (!isCalendarDate(visitDate) || visitDate > today) {
     return reply.code(400).send({ error: "Visit date must be a valid branch-local date that is not in the future." });
   }
@@ -1269,6 +1435,18 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("
       await connection.rollback();
       return reply.code(404).send({ error: "Patient was not found at this branch." });
     }
+    let appointment = null;
+    if (appointmentId) {
+      const [appointments] = await connection.execute(
+        "SELECT id, status, start_at AS startAt FROM clinic_appointments WHERE id = ? AND branch_id = ? AND patient_id = ? LIMIT 1 FOR UPDATE",
+        [appointmentId, branchId, patient.id],
+      );
+      appointment = appointments[0];
+      if (!appointment || !["BOOKED", "CONFIRMED"].includes(appointment.status) || calendarDateInTimezone(new Date(appointment.startAt), timezone) !== visitDate) {
+        await connection.rollback();
+        return reply.code(409).send({ error: "This appointment is no longer available for check-in on the selected date." });
+      }
+    }
     const [activeVisits] = await connection.execute(
       `SELECT chart_number AS chartNumber, status FROM clinic_visits
        WHERE patient_id = ? AND branch_id = ? AND status IN ('WAITING_VITALS', 'WAITING_DOCTOR', 'AWAITING_POS')
@@ -1291,6 +1469,16 @@ app.post("/api/patients/:patientId/check-in", { preHandler: [requirePermission("
        VALUES (?, ?, 'clinic_visit', ?, 1, 'clinic.visit-opened', ?)`,
       [eventId, branchId, visitId, JSON.stringify(eventPayload)],
     );
+    if (appointment) {
+      const appointmentVersion = 2;
+      await connection.execute("UPDATE clinic_appointments SET status = 'ARRIVED', visit_id = ?, version = ? WHERE id = ? AND branch_id = ?", [visitId, appointmentVersion, appointment.id, branchId]);
+      await connection.execute(
+        `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+         VALUES (?, ?, 'clinic_appointment', ?, ?, 'clinic.appointment-status-changed', ?)`,
+        [randomUUID(), branchId, appointment.id, appointmentVersion, JSON.stringify({ appointmentId: appointment.id, branchId, visitId, status: "ARRIVED", version: appointmentVersion })],
+      );
+      await writeActivity(connection, request, "APPOINTMENT_ARRIVED", "appointment", appointment.id);
+    }
     await writeActivity(connection, request, "VISIT_CHECKED_IN", "visit", visitId);
     await connection.commit();
     return reply.code(201).send({ ...visit, patient, eventId });
