@@ -1,10 +1,10 @@
 # Remote Clinic event receiver
 
-The branch server owns clinical writes. It sends each committed outbox event to a separate remote server over HTTPS. The receiver stores events idempotently and updates branch-scoped patient and visit read models in the same transaction. Local branches remain the source of truth; remote data is an oversight copy.
+The branch server owns branch writes. It sends each committed outbox event to a separate remote server over HTTPS. The receiver stores events idempotently and updates branch-scoped patient, visit, and appointment read models in the same transaction. Local branches remain the source of truth; remote data is an oversight copy.
 
 ## Start the remote receiver
 
-Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, then `db/013_remote_clinic_read_models.sql`. Set these server-side values and start `npm run remote:dev`:
+Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, `db/013_remote_clinic_read_models.sql`, and `db/018_remote_clinic_appointments.sql` in order. Set these server-side values and start `npm run remote:dev`:
 
 - `CLINICOS_REMOTE_MYSQL_URL`: remote receiver database URL.
 - `CLINICOS_REMOTE_ADMIN_TOKEN`: a random secret of at least 32 characters. Use it for enrolling branches and non-browser service clients.
@@ -13,7 +13,7 @@ Create a separate MySQL database for the remote receiver and apply `db/012_remot
 - Set `CLINICOS_REMOTE_WEB_ORIGIN` to the remote console origin (comma-separated if needed); local development defaults to `http://127.0.0.1:5174`.
 - `CLINICOS_REMOTE_COOKIE_SECURE` defaults to true in production and false otherwise. Keep it enabled behind HTTPS.
 
-Start the remote oversight interface in another terminal with `npm run remote:ui`, then open `http://127.0.0.1:5174`. Enter the remote API URL and operator email/password on the sign-in screen. The server issues an eight-hour HttpOnly session cookie; session records are held in memory and are invalidated when the receiver restarts. Use HTTPS for hosted deployments. The console provides branch summaries, searchable visits and patients, and read-only clinical detail views.
+Start the remote oversight interface in another terminal with `npm run remote:ui`, then open `http://127.0.0.1:5174`. Enter the remote API URL and operator email/password on the sign-in screen. The server issues an eight-hour HttpOnly session cookie; session records are held in memory and are invalidated when the receiver restarts. Use HTTPS for hosted deployments. The console provides branch summaries, searchable visits and patients, a read-only appointment schedule, and read-only clinical detail views.
 
 ## Enroll a branch
 
@@ -27,7 +27,7 @@ Set the same branch sync token on the branch server as `CLINICOS_REMOTE_SYNC_TOK
 
 The event envelope contains `eventId`, `branchId`, `aggregateType`, `aggregateId`, `aggregateVersion`, `eventType`, `occurredAt`, and `payload`. The receiver authenticates the bearer token against the enrolled branch, verifies the payload branch identity when present, and requires the next aggregate version. It commits the event before returning `{ "eventId": "…", "accepted": true }`. An identical retry returns `{ "eventId": "…", "duplicate": true }`. A version gap returns HTTP 409 for branch retry; reused IDs with different content return 422.
 
-For supported Clinic projections, the receiver also checks that the visit or patient ID, payload version, branch identity, date, and resulting status agree with the event envelope and transition type. Invalid supported-event payloads are durably recorded as `UNSUPPORTED` without changing their clinical read model, so operators can see the projection problem while the branch continues syncing later events.
+For supported Clinic projections, the receiver also checks that the visit, patient, or appointment ID, payload version, branch identity, date, and resulting status agree with the event envelope and transition type. Invalid supported-event payloads are durably recorded as `UNSUPPORTED` without changing their read model, so operators can see the projection problem while the branch continues syncing later events.
 
 Remote admin APIs:
 
@@ -35,6 +35,7 @@ Remote admin APIs:
 - `GET /api/remote/overview?fromDate={date}&toDate={date}`: per-branch patient totals and date-filtered visit totals, active visits, and visits awaiting POS. Dates use `YYYY-MM-DD`; either endpoint can be omitted.
 - `GET /api/remote/patients?branchId={uuid}&q={text}&limit=100`: searchable, branch-scoped patient profiles. Omit branchId to search across branches.
 - `GET /api/remote/visits?branchId={uuid}&status={status}&fromDate={date}&toDate={date}&q={text}&limit=100`: searchable and date-filtered visits with patient identity, vitals, and consultation data. Omit branchId to search across branches.
+- `GET /api/remote/appointments?branchId={uuid}&fromDate={date}&toDate={date}&q={text}&limit=100`: searchable and date-filtered appointment schedule records. Omit branchId to search across branches. Appointment writes are accepted only from enrolled branch sync credentials.
 - `GET /api/remote/events?branchId={uuid}&projectionStatus=UNSUPPORTED&fromDate={date}&toDate={date}&q={text}&limit=50`: recent event delivery and projection metadata, limited to 200 per request. Clinical payloads are not returned by this endpoint.
 - `POST /api/remote/events/{branchId}/{eventId}/reproject`: retries a stored unsupported event against the current projector and updates its projection status. Already applied events are idempotent; the event payload is never returned to the console.
 
