@@ -30,6 +30,12 @@
 
 Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_AND_INTEGRATION_MAP.md` and `apps/web/src/lib/patientId.ts`; see migration `db/014_clinic_patient_identity.sql`.
 
+## ClinicOS implementation: lab-only registration
+
+| Action | Actor / permission | Input and matching rules | Saved effect and failure behavior |
+| --- | --- | --- | --- |
+| Register a lab patient | Receptionist/admin; `labs.register`; branch-local active laboratory required | Name, phone, age (whole number 0–120), address, requested test and laboratory are required; ID is optional. Name, ID, address and test are capped at 191 characters. Normalize the Sri Lankan phone using the existing whitespace/parenthesis/hyphen removal and `0XXXXXXXXX` rule. Match Clinic patient by ID first, then phone; if none, search previous lab registrations by ID or phone. Staff explicitly choose to use a found match; phone-only matches are not silently linked. | Create `clinic_lab_registrations`, optionally linked to an existing Clinic patient, and audit the action. Never create a Clinic patient, visit, consultation token, or POS bill from this form. Future work: project lab registrations to remote oversight and add lab reports. |
+
 ## ClinicOS implementation: medicine catalogue sync
 
 | Action | Actor / permission | Input and validation | Saved effect | Failure and offline behavior |

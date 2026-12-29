@@ -1,0 +1,21 @@
+CREATE TABLE clinic_lab_registrations (
+  id CHAR(36) PRIMARY KEY,
+  branch_id CHAR(36) NOT NULL,
+  patient_id CHAR(36) NULL,
+  laboratory_id CHAR(36) NOT NULL,
+  registered_by_id CHAR(36) NULL,
+  full_name VARCHAR(191) NOT NULL,
+  identity_number VARCHAR(191) NULL,
+  phone VARCHAR(10) NOT NULL,
+  age TINYINT UNSIGNED NOT NULL,
+  address VARCHAR(191) NOT NULL,
+  test_name VARCHAR(191) NOT NULL,
+  registered_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  created_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_lab_registration_patient FOREIGN KEY (patient_id) REFERENCES clinic_patients(id) ON DELETE SET NULL,
+  CONSTRAINT fk_lab_registration_laboratory FOREIGN KEY (laboratory_id) REFERENCES clinic_laboratories(id),
+  CONSTRAINT fk_lab_registration_user FOREIGN KEY (registered_by_id) REFERENCES clinic_users(id) ON DELETE SET NULL,
+  KEY ix_lab_registration_branch_time (branch_id, registered_at),
+  KEY ix_lab_registration_branch_phone (branch_id, phone, registered_at),
+  KEY ix_lab_registration_branch_identity (branch_id, identity_number, registered_at)
+);

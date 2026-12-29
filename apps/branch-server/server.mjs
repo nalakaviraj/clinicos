@@ -349,6 +349,8 @@ const configurablePermissions = [
   { key: "visits.view", label: "View active visits and dashboard" },
   { key: "patients.view", label: "View patient records" },
   { key: "patients.manage", label: "Register and update patients" },
+  { key: "labs.view", label: "View lab-patient registrations" },
+  { key: "labs.register", label: "Register lab patients" },
   { key: "visits.checkin", label: "Check in existing patients" },
   { key: "vitals.view", label: "View Vitals records" },
   { key: "vitals.record", label: "Record Vitals" },
@@ -366,6 +368,7 @@ const rolePermissionDefaults = {
     "appointments.view": true, "appointments.manage": true,
     "visits.view": true,
     "patients.view": true, "patients.manage": true, "visits.checkin": true,
+    "labs.view": true, "labs.register": true,
     "vitals.view": true, "vitals.record": true,
     "consultations.view": false, "consultations.save": false,
     "billing.view": true, "billing.confirm": true,
@@ -375,6 +378,7 @@ const rolePermissionDefaults = {
     "appointments.view": true, "appointments.manage": false,
     "visits.view": true,
     "patients.view": true, "patients.manage": false, "visits.checkin": false,
+    "labs.view": false, "labs.register": false,
     "vitals.view": true, "vitals.record": true,
     "consultations.view": true, "consultations.save": true,
     "billing.view": false, "billing.confirm": false,
@@ -656,6 +660,124 @@ app.patch("/api/settings/laboratories/:laboratoryId", { preHandler: [requireRole
     if (error?.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A laboratory with this name already exists at this branch." });
     request.log.error({ err: error }, "Laboratory update failed");
     return reply.code(500).send({ error: "Laboratory could not be updated." });
+  } finally { connection.release(); }
+});
+
+app.get("/api/laboratories", { preHandler: [requirePermission("labs.view")] }, async () => {
+  const [rows] = await pool.execute(
+    "SELECT id, name FROM clinic_laboratories WHERE branch_id = ? AND is_active = TRUE ORDER BY name",
+    [branchId],
+  );
+  return rows;
+});
+
+function normalizeLabPatientName(value) {
+  return String(value ?? "").trim().replace(/\s+/g, " ").replace(/\S+/g, (word) => word.replace(/([A-Za-z])([A-Za-z]*)/g, (_match, first, rest) => first.toUpperCase() + rest.toLowerCase()));
+}
+
+function ageAtBranchToday(dateOfBirth, timezone) {
+  if (!dateOfBirth) return null;
+  const dob = String(dateOfBirth).slice(0, 10);
+  const today = todayInTimezone(timezone);
+  const [by, bm, bd] = dob.split("-").map(Number);
+  const [ty, tm, td] = today.split("-").map(Number);
+  return ty - by - (tm < bm || (tm === bm && td < bd) ? 1 : 0);
+}
+
+app.get("/api/lab-registrations", { preHandler: [requirePermission("labs.view")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().toLowerCase();
+  if (query.length > 100) return reply.code(400).send({ error: "Search must be 100 characters or fewer." });
+  const [rows] = await pool.execute(
+    `SELECT r.id, r.patient_id AS patientId, r.full_name AS fullName, r.identity_number AS identityNumber,
+       r.phone, r.age, r.address, r.test_name AS testName, r.registered_at AS registeredAt,
+       l.id AS laboratoryId, l.name AS laboratoryName
+     FROM clinic_lab_registrations r
+     JOIN clinic_laboratories l ON l.id = r.laboratory_id AND l.branch_id = r.branch_id
+     WHERE r.branch_id = ?
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', r.full_name, r.identity_number, r.phone, r.test_name, l.name))) > 0)
+     ORDER BY r.registered_at DESC LIMIT 200`,
+    [branchId, query, query],
+  );
+  return rows;
+});
+
+app.get("/api/lab-registrations/match", { preHandler: [requirePermission("labs.register")] }, async (request, reply) => {
+  const identityNumber = String(request.query?.identityNumber ?? "").trim().toUpperCase();
+  const phoneInput = String(request.query?.phone ?? "").trim();
+  const phone = phoneInput.replace(/[\s()-]/g, "");
+  if (identityNumber.length > 191 || (phone && !/^0[1-9]\d{8}$/.test(phone))) {
+    return reply.code(400).send({ error: "Enter a valid ID and Sri Lankan phone number before checking for a match." });
+  }
+  if (!identityNumber && !phone) return null;
+  let [patients] = identityNumber ? await pool.execute(
+    `SELECT id, mrn, first_name AS firstName, last_name AS lastName, identity_number AS identityNumber,
+       phone, address, DATE_FORMAT(date_of_birth, '%Y-%m-%d') AS dateOfBirth
+     FROM clinic_patients WHERE branch_id = ? AND identity_number = ? LIMIT 1`,
+    [branchId, identityNumber],
+  ) : [[]];
+  if (!patients[0] && phone) [patients] = await pool.execute(
+    `SELECT id, mrn, first_name AS firstName, last_name AS lastName, identity_number AS identityNumber,
+       phone, address, DATE_FORMAT(date_of_birth, '%Y-%m-%d') AS dateOfBirth
+     FROM clinic_patients WHERE branch_id = ? AND phone = ? ORDER BY updated_at DESC LIMIT 1`,
+    [branchId, phone],
+  );
+  if (patients[0]) {
+    const patient = patients[0];
+    return { source: "clinic", patientId: patient.id, mrn: patient.mrn, fullName: `${patient.firstName} ${patient.lastName}`, identityNumber: patient.identityNumber ?? "", phone: patient.phone, address: patient.address, age: ageAtBranchToday(patient.dateOfBirth, await getBranchTimezone()), registeredAt: null };
+  }
+  const alternatives = [];
+  if (identityNumber) alternatives.push("identity_number = ?");
+  if (phone) alternatives.push("phone = ?");
+  const params = [branchId, ...(identityNumber ? [identityNumber] : []), ...(phone ? [phone] : [])];
+  const [previous] = await pool.execute(
+    `SELECT id, patient_id AS patientId, full_name AS fullName, identity_number AS identityNumber,
+       phone, age, address, registered_at AS registeredAt
+     FROM clinic_lab_registrations WHERE branch_id = ? AND (${alternatives.join(" OR ")})
+     ORDER BY registered_at DESC LIMIT 1`,
+    params,
+  );
+  return previous[0] ? { source: "lab", patientId: previous[0].patientId, mrn: null, ...previous[0] } : null;
+});
+
+app.post("/api/lab-registrations", { preHandler: [requirePermission("labs.register")] }, async (request, reply) => {
+  const fullName = normalizeLabPatientName(request.body?.fullName);
+  const identityNumber = String(request.body?.identityNumber ?? "").trim().toUpperCase();
+  const phone = String(request.body?.phone ?? "").replace(/[\s()-]/g, "").trim();
+  const age = Number(request.body?.age);
+  const address = String(request.body?.address ?? "").trim();
+  const testName = String(request.body?.testName ?? "").trim();
+  const laboratoryId = String(request.body?.laboratoryId ?? "");
+  const requestedPatientId = String(request.body?.patientId ?? "").trim();
+  if (!fullName || fullName.length > 191 || identityNumber.length > 191 || !/^0[1-9]\d{8}$/.test(phone) || !Number.isInteger(age) || age < 0 || age > 120 || !address || address.length > 191 || !testName || testName.length > 191 || !uuidPattern.test(laboratoryId) || (requestedPatientId && !uuidPattern.test(requestedPatientId))) {
+    return reply.code(400).send({ error: "Complete the required fields. Age must be a whole number from 0 to 120, and phone must be a valid Sri Lankan number." });
+  }
+  const id = randomUUID();
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [laboratories] = await connection.execute("SELECT id FROM clinic_laboratories WHERE id = ? AND branch_id = ? AND is_active = TRUE LIMIT 1 FOR UPDATE", [laboratoryId, branchId]);
+    if (!laboratories[0]) { await connection.rollback(); return reply.code(409).send({ error: "Select an active laboratory. Refresh the list if its status changed." }); }
+    let patientId = requestedPatientId || null;
+    if (patientId) {
+      const [patients] = await connection.execute("SELECT id FROM clinic_patients WHERE id = ? AND branch_id = ? LIMIT 1 FOR UPDATE", [patientId, branchId]);
+      if (!patients[0]) { await connection.rollback(); return reply.code(409).send({ error: "The selected clinic patient is no longer available at this branch." }); }
+    } else if (identityNumber) {
+      const [patients] = await connection.execute("SELECT id FROM clinic_patients WHERE branch_id = ? AND identity_number = ? LIMIT 1 FOR UPDATE", [branchId, identityNumber]);
+      if (patients[0]) patientId = patients[0].id;
+    }
+    await connection.execute(
+      `INSERT INTO clinic_lab_registrations
+       (id, branch_id, patient_id, laboratory_id, registered_by_id, full_name, identity_number, phone, age, address, test_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, branchId, patientId, laboratoryId, request.auth.id, fullName, identityNumber || null, phone, age, address, testName],
+    );
+    await writeActivity(connection, request, "LAB_PATIENT_REGISTERED", "lab_registration", id);
+    await connection.commit();
+    return reply.code(201).send({ id, patientId, fullName, identityNumber: identityNumber || null, phone, age, address, testName, laboratoryId, registeredAt: new Date().toISOString() });
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Lab patient registration failed");
+    return reply.code(500).send({ error: "Lab patient registration could not be saved." });
   } finally { connection.release(); }
 });
 
