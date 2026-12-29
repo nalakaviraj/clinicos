@@ -20,6 +20,8 @@ function branchToday(timezone: string) {
 
 export default function PatientsWorkspace({ api, token, canEdit, timezone, doctors, onVisitCreated }: { api: string; token: string; canEdit: boolean; timezone: string; doctors: { id: string; fullName: string }[]; onVisitCreated: (visit: { id: string; name: string; mrn: string; phone: string; visit: string; visitDate: string; stage: 'Waiting for vitals' | 'Waiting for doctor'; doctor: string; time: string; vitals: null }) => void }) {
   const [query, setQuery] = useState('')
+  const [registeredFrom, setRegisteredFrom] = useState('')
+  const [registeredTo, setRegisteredTo] = useState('')
   const [patients, setPatients] = useState<PatientRow[]>([])
   const [loading, setLoading] = useState(true)
   const [chart, setChart] = useState<Chart | null>(null)
@@ -31,12 +33,19 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
   const [checkInDate, setCheckInDate] = useState('')
   const [skipVitals, setSkipVitals] = useState(false)
 
+  function patientSearchUrl() {
+    const params = new URLSearchParams({ q: query })
+    if (registeredFrom) params.set('from', registeredFrom)
+    if (registeredTo) params.set('to', registeredTo)
+    return `${api}/api/patients?${params}`
+  }
+
   useEffect(() => {
     let active = true
     const timer = setTimeout(async () => {
       setLoading(true); setNotice('')
       try {
-        const response = await fetch(`${api}/api/patients?q=${encodeURIComponent(query)}`, { headers: { Authorization: `Bearer ${token}` } })
+        const response = await fetch(patientSearchUrl(), { headers: { Authorization: `Bearer ${token}` } })
         const result = await response.json()
         if (!response.ok) throw new Error(result.error ?? 'Patient records could not be loaded.')
         if (active) setPatients(result)
@@ -44,7 +53,7 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
       finally { if (active) setLoading(false) }
     }, 180)
     return () => { active = false; clearTimeout(timer) }
-  }, [api, token, query])
+  }, [api, token, query, registeredFrom, registeredTo])
 
   useEffect(() => {
     let active = true
@@ -53,7 +62,7 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
       if (refreshing) return
       refreshing = true
       try {
-        const response = await fetch(`${api}/api/patients?q=${encodeURIComponent(query)}`, {
+        const response = await fetch(patientSearchUrl(), {
           headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000),
         })
         const result = await response.json()
@@ -63,7 +72,7 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
     }
     const timer = window.setInterval(() => void refresh(), 5000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [api, token, query])
+  }, [api, token, query, registeredFrom, registeredTo])
 
   async function openChart(patientId: string) {
     setChartBusy(true); setNotice('')
@@ -123,7 +132,7 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
   }
 
   return <>
-    <div className="panel patient-directory"><div className="panel-top"><div><h3>Patient records</h3><p>{loading ? 'Searching…' : `${patients.length} patients shown`}</p></div><input className="patient-search" aria-label="Search patient records" placeholder="Search name, MRN, ID, or phone" value={query} onChange={event => setQuery(event.target.value)} /></div>
+    <div className="panel patient-directory"><div className="panel-top"><div><h3>Patient records</h3><p>{loading ? 'Searching…' : `${patients.length} patients shown`}</p></div><div className="patient-controls"><input className="patient-search" aria-label="Search patient records" placeholder="Search name, MRN, ID, or phone" value={query} onChange={event => setQuery(event.target.value)} /><label>Registered from<input aria-label="Registered from" type="date" max={branchToday(timezone)} value={registeredFrom} onChange={event => setRegisteredFrom(event.target.value)} /></label><label>Registered to<input aria-label="Registered to" type="date" max={branchToday(timezone)} value={registeredTo} onChange={event => setRegisteredTo(event.target.value)} /></label></div></div>
       {notice && !chart && <div className="settings-notice" role="status">{notice}<button onClick={() => setNotice('')} aria-label="Dismiss">×</button></div>}
       <div className="table-wrap"><table><thead><tr><th>PATIENT</th><th>MRN</th><th>PATIENT ID</th><th>PHONE</th><th>VISITS</th><th>LAST VISIT</th><th>ACTIONS</th></tr></thead><tbody>{patients.map(patient => <tr key={patient.id}><td><strong>{patient.firstName} {patient.lastName}</strong></td><td>{patient.mrn}</td><td>{patient.identityType === 'NOID' ? '—' : patient.identityNumber}</td><td>{patient.phone}</td><td>{patient.visitCount}</td><td>{patient.lastVisitAt ? formatCalendarDate(patient.lastVisitAt) : '—'}</td><td><button className="row-action" onClick={() => void openChart(patient.id)}>{chartBusy ? 'Loading…' : 'Open chart'}</button>{canEdit && <><button className="row-action" disabled={Boolean(checkInId)} onClick={() => beginCheckIn(patient, false)}> · Check in</button><button className="row-action" disabled={Boolean(checkInId)} onClick={() => beginCheckIn(patient, true)}> · Send to doctor (skip vitals) →</button></>}</td></tr>)}</tbody></table>{!loading && patients.length === 0 && <div className="empty">No patient records match this search.</div>}</div>
     </div>

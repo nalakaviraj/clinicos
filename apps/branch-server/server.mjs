@@ -1346,8 +1346,17 @@ app.get("/api/reports/consultations", { preHandler: [requirePermission("reports.
   return rows;
 });
 
-app.get("/api/patients", { preHandler: [requireAnyPermission("patients.view", "appointments.manage")] }, async (request) => {
+app.get("/api/patients", { preHandler: [requireAnyPermission("patients.view", "appointments.manage")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid registration date range in this branch time zone, not in the future." });
+  }
+  const fromUtc = from ? branchLocalMidnightUtc(from, timezone) : null;
+  const toUtc = to ? branchLocalMidnightUtc(nextCalendarDate(to), timezone) : null;
   const [rows] = await pool.execute(
     `SELECT p.id, p.mrn, p.first_name AS firstName, p.last_name AS lastName, p.phone, p.address,
       p.assigned_doctor AS doctor, p.identity_type AS identityType, p.identity_number AS identityNumber,
@@ -1355,9 +1364,11 @@ app.get("/api/patients", { preHandler: [requireAnyPermission("patients.view", "a
       (SELECT COUNT(*) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS visitCount,
       (SELECT MAX(v.visit_date) FROM clinic_visits v WHERE v.patient_id = p.id AND v.branch_id = p.branch_id) AS lastVisitAt
      FROM clinic_patients p
-     WHERE p.branch_id = ? AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, p.identity_number))) > 0)
+     WHERE p.branch_id = ?
+       AND (? IS NULL OR p.created_at >= ?) AND (? IS NULL OR p.created_at < ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.mrn, p.first_name, p.last_name, p.phone, p.identity_number))) > 0)
      ORDER BY p.updated_at DESC LIMIT 200`,
-    [branchId, query, query],
+    [branchId, fromUtc, fromUtc, toUtc, toUtc, query, query],
   );
   return rows;
 });
