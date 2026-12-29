@@ -587,6 +587,78 @@ app.patch("/api/settings/branch", { preHandler: [requireRoles("admin")] }, async
   return { branchId, branchName, timezone };
 });
 
+function validLaboratoryDetails(body) {
+  const name = String(body?.name ?? "").trim();
+  const agentName = String(body?.agentName ?? "").trim();
+  const phone = String(body?.phone ?? "").replace(/[\s()-]/g, "").trim();
+  if (!name || name.length > 191 || !agentName || agentName.length > 191 || !/^0[1-9]\d{8}$/.test(phone)) return null;
+  return { name, agentName, phone };
+}
+
+app.get("/api/settings/laboratories", { preHandler: [requireRoles("admin")] }, async () => {
+  const [rows] = await pool.execute(
+    `SELECT id, name, agent_name AS agentName, phone, is_active AS isActive, version
+     FROM clinic_laboratories WHERE branch_id = ? ORDER BY is_active DESC, name`,
+    [branchId],
+  );
+  return rows.map((row) => ({ ...row, isActive: Boolean(row.isActive), version: Number(row.version) }));
+});
+
+app.post("/api/settings/laboratories", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const details = validLaboratoryDetails(request.body);
+  if (!details) return reply.code(400).send({ error: "Enter a laboratory name, contact person, and valid Sri Lankan phone number in 0XXXXXXXXX format." });
+  const id = randomUUID();
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.execute(
+      "INSERT INTO clinic_laboratories (id, branch_id, name, agent_name, phone) VALUES (?, ?, ?, ?, ?)",
+      [id, branchId, details.name, details.agentName, details.phone],
+    );
+    await writeActivity(connection, request, "LABORATORY_CREATED", "laboratory", id);
+    await connection.commit();
+    return reply.code(201).send({ id, ...details, isActive: true, version: 1 });
+  } catch (error) {
+    await connection.rollback();
+    if (error?.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A laboratory with this name already exists at this branch." });
+    request.log.error({ err: error }, "Laboratory creation failed");
+    return reply.code(500).send({ error: "Laboratory could not be created." });
+  } finally { connection.release(); }
+});
+
+app.patch("/api/settings/laboratories/:laboratoryId", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const details = validLaboratoryDetails(request.body);
+  const isActive = request.body?.isActive;
+  const expectedVersion = Number(request.body?.version);
+  if (!details || typeof isActive !== "boolean" || !Number.isInteger(expectedVersion) || expectedVersion < 1 || !uuidPattern.test(request.params.laboratoryId)) {
+    return reply.code(400).send({ error: "Enter valid laboratory details and active status." });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      "SELECT version FROM clinic_laboratories WHERE id = ? AND branch_id = ? FOR UPDATE",
+      [request.params.laboratoryId, branchId],
+    );
+    if (!rows[0]) { await connection.rollback(); return reply.code(404).send({ error: "Laboratory was not found at this branch." }); }
+    if (Number(rows[0].version) !== expectedVersion) { await connection.rollback(); return reply.code(409).send({ error: "This laboratory changed elsewhere. Refresh the list and try again." }); }
+    const [result] = await connection.execute(
+      `UPDATE clinic_laboratories SET name = ?, agent_name = ?, phone = ?, is_active = ?, version = version + 1
+       WHERE id = ? AND branch_id = ? AND version = ?`,
+      [details.name, details.agentName, details.phone, isActive, request.params.laboratoryId, branchId, expectedVersion],
+    );
+    if (!result.affectedRows) { await connection.rollback(); return reply.code(409).send({ error: "This laboratory changed elsewhere. Refresh the list and try again." }); }
+    await writeActivity(connection, request, "LABORATORY_UPDATED", "laboratory", request.params.laboratoryId);
+    await connection.commit();
+    return { id: request.params.laboratoryId, ...details, isActive, version: expectedVersion + 1 };
+  } catch (error) {
+    await connection.rollback();
+    if (error?.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A laboratory with this name already exists at this branch." });
+    request.log.error({ err: error }, "Laboratory update failed");
+    return reply.code(500).send({ error: "Laboratory could not be updated." });
+  } finally { connection.release(); }
+});
+
 function medicineBillingConfig() {
   const baseUrl = String(process.env.EXTERNAL_BILLING_BASE_URL ?? "").trim().replace(/\/+$/, "");
   const token = String(process.env.EXTERNAL_BILLING_SYNC_TOKEN ?? "").trim();
