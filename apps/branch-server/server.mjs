@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const branchId = process.env.CLINICOS_BRANCH_ID;
 const mysqlUrl = process.env.CLINICOS_MYSQL_URL;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const posCallbackToken = String(process.env.CLINICOS_POS_CALLBACK_TOKEN ?? "").trim();
 if (!branchId || !mysqlUrl) {
   throw new Error("Set CLINICOS_BRANCH_ID and CLINICOS_MYSQL_URL for the development branch server.");
