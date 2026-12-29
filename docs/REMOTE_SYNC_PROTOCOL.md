@@ -27,6 +27,8 @@ Set the same branch sync token on the branch server as `CLINICOS_REMOTE_SYNC_TOK
 
 The event envelope contains `eventId`, `branchId`, `aggregateType`, `aggregateId`, `aggregateVersion`, `eventType`, `occurredAt`, and `payload`. The receiver authenticates the bearer token against the enrolled branch, verifies the payload branch identity when present, and requires the next aggregate version. It commits the event before returning `{ "eventId": "…", "accepted": true }`. An identical retry returns `{ "eventId": "…", "duplicate": true }`. A version gap returns HTTP 409 for branch retry; reused IDs with different content return 422.
 
+Serialize JavaScript `Date` parameters with the MySQL connection timezone set to UTC (`timezone: "Z"`). `TIMESTAMP` retry deadlines are compared by MySQL, and appointment `DATETIME` values represent UTC instants. A workstation's local timezone must not shift either value.
+
 For supported Clinic projections, the receiver also checks that the visit, patient, or appointment ID, payload version, branch identity, date, and resulting status agree with the event envelope and transition type. Invalid supported-event payloads are durably recorded as `UNSUPPORTED` without changing their read model, so operators can see the projection problem while the branch continues syncing later events.
 
 Remote admin APIs:

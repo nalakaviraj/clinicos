@@ -15,7 +15,10 @@ if (!branchId || !mysqlUrl) {
 }
 if (posCallbackToken && posCallbackToken.length < 32) throw new Error("CLINICOS_POS_CALLBACK_TOKEN must be at least 32 characters when configured.");
 
-const pool = mysql.createPool(mysqlUrl);
+// Persist Date parameters in UTC. The database host may use UTC while the
+// workstation uses a branch-local timezone; mysql2 otherwise serializes Date
+// values using the workstation timezone and can postpone retry timestamps.
+const pool = mysql.createPool({ uri: mysqlUrl, timezone: "Z" });
 const app = Fastify({ logger: true, bodyLimit: 32 * 1024 });
 const scryptAsync = promisify(scrypt);
 const sessionHours = 8;

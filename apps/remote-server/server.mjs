@@ -8,7 +8,9 @@ const adminToken = String(process.env.CLINICOS_REMOTE_ADMIN_TOKEN ?? "").trim();
 if (!mysqlUrl) throw new Error("Set CLINICOS_REMOTE_MYSQL_URL for the remote ClinicOS receiver.");
 if (adminToken.length < 32) throw new Error("Set CLINICOS_REMOTE_ADMIN_TOKEN to a secret of at least 32 characters.");
 
-const pool = mysql.createPool(mysqlUrl);
+// Keep branch event timestamps and appointment schedule datetimes in UTC even
+// when the remote server process runs in a different local timezone.
+const pool = mysql.createPool({ uri: mysqlUrl, timezone: "Z" });
 const app = Fastify({ logger: true, bodyLimit: 1024 * 1024 });
 const remoteAdminEmail = String(process.env.CLINICOS_REMOTE_ADMIN_EMAIL ?? "").trim().toLowerCase();
 const remoteAdminPasswordHash = process.env.CLINICOS_REMOTE_ADMIN_PASSWORD
