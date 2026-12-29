@@ -37,7 +37,7 @@ Create an empty MySQL database, then apply `db/001_clinic_visit_outbox.sql` thro
 
 ## Branch reports
 
-The Reports workspace includes patient encounters, consultations, and Vitals reports with branch-local visit-date filters, search, and CSV export. Each report currently returns at most the latest 200 rows. The admin-only Activity Log records successful patient, visit, Vitals, consultation, POS, staff, branch-settings, medicine-sync, and blocked-sync-retry actions. It stores action metadata and record IDs, not clinical note contents; failed actions and page views are not included yet.
+The Reports workspace includes patient encounters, consultations, Vitals, and lab-patient reports with branch-local date filters, search, and CSV export. Lab reports filter by laboratory and show up to 500 rows; other reports show up to 200. The admin-only Activity Log records successful patient, visit, Vitals, consultation, lab-registration, POS, staff, branch-settings, medicine-sync, and blocked-sync-retry actions. It stores action metadata and record IDs, not clinical note contents; failed actions and page views are not included yet.
 
 To create the Windows x64 preview installer on Windows, run `npm install` then `npm run package:win`. The NSIS setup wizard installs per-user and creates Start Menu and desktop shortcuts. The output is written to `release/`. This installer is for the UI preview only: it still has demo data and does not install or connect to a branch server. Do not distribute it as a clinic production installer.
 

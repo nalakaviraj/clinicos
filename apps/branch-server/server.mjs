@@ -361,6 +361,7 @@ const configurablePermissions = [
   { key: "reports.patients", label: "View patient reports" },
   { key: "reports.consultations", label: "View consultation reports" },
   { key: "reports.vitals", label: "View Vitals reports" },
+  { key: "reports.labRegistrations", label: "View lab-patient reports" },
 ];
 const permissionKeys = new Set(configurablePermissions.map((permission) => permission.key));
 const rolePermissionDefaults = {
@@ -372,7 +373,7 @@ const rolePermissionDefaults = {
     "vitals.view": true, "vitals.record": true,
     "consultations.view": false, "consultations.save": false,
     "billing.view": true, "billing.confirm": true,
-    "reports.patients": true, "reports.consultations": false, "reports.vitals": true,
+    "reports.patients": true, "reports.consultations": false, "reports.vitals": true, "reports.labRegistrations": true,
   },
   doctor: {
     "appointments.view": true, "appointments.manage": false,
@@ -382,7 +383,7 @@ const rolePermissionDefaults = {
     "vitals.view": true, "vitals.record": true,
     "consultations.view": true, "consultations.save": true,
     "billing.view": false, "billing.confirm": false,
-    "reports.patients": true, "reports.consultations": true, "reports.vitals": true,
+    "reports.patients": true, "reports.consultations": true, "reports.vitals": true, "reports.labRegistrations": false,
   },
 };
 
@@ -663,12 +664,14 @@ app.patch("/api/settings/laboratories/:laboratoryId", { preHandler: [requireRole
   } finally { connection.release(); }
 });
 
-app.get("/api/laboratories", { preHandler: [requirePermission("labs.view")] }, async () => {
+app.get("/api/laboratories", { preHandler: [requireAnyPermission("labs.view", "reports.labRegistrations")] }, async (request) => {
+  const includeInactive = request.query?.includeInactive === "true";
   const [rows] = await pool.execute(
-    "SELECT id, name FROM clinic_laboratories WHERE branch_id = ? AND is_active = TRUE ORDER BY name",
-    [branchId],
+    `SELECT id, name, is_active AS isActive FROM clinic_laboratories
+     WHERE branch_id = ? AND (? = TRUE OR is_active = TRUE) ORDER BY is_active DESC, name`,
+    [branchId, includeInactive],
   );
-  return rows;
+  return rows.map((row) => ({ ...row, isActive: Boolean(row.isActive) }));
 });
 
 function normalizeLabPatientName(value) {
@@ -1519,6 +1522,36 @@ app.get("/api/reports/patients", { preHandler: [requirePermission("reports.patie
        ))
      ORDER BY lastVisitDate DESC, p.updated_at DESC LIMIT 200`,
     [branchId, query, query, from, to, from, from, to, to],
+  );
+  return rows;
+});
+
+app.get("/api/reports/lab-registrations", { preHandler: [requirePermission("reports.labRegistrations")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const laboratoryId = String(request.query?.laboratoryId ?? "").trim();
+  const timezone = await getBranchTimezone();
+  const today = todayInTimezone(timezone);
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid branch-local registration date range that is not in the future." });
+  }
+  if (laboratoryId && !uuidPattern.test(laboratoryId)) return reply.code(400).send({ error: "Laboratory selection is invalid." });
+  const fromUtc = from ? branchLocalMidnightUtc(from, timezone) : null;
+  const toUtc = to ? branchLocalMidnightUtc(nextCalendarDate(to), timezone) : null;
+  const [rows] = await pool.execute(
+    `SELECT r.id AS labRegistrationId, r.patient_id AS patientId, r.full_name AS fullName,
+       r.identity_number AS identityNumber, r.phone, r.age, r.address, r.test_name AS testName,
+       r.registered_at AS registeredAt, r.laboratory_id AS laboratoryId, l.name AS laboratoryName,
+       COALESCE(u.full_name, '—') AS registeredBy
+     FROM clinic_lab_registrations r
+     JOIN clinic_laboratories l ON l.id = r.laboratory_id AND l.branch_id = r.branch_id
+     LEFT JOIN clinic_users u ON u.id = r.registered_by_id AND u.branch_id = r.branch_id
+     WHERE r.branch_id = ? AND (? IS NULL OR r.registered_at >= ?) AND (? IS NULL OR r.registered_at < ?)
+       AND (? = '' OR r.laboratory_id = ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', r.full_name, r.identity_number, r.phone, r.test_name, r.address, l.name, u.full_name))) > 0)
+     ORDER BY r.registered_at DESC LIMIT 500`,
+    [branchId, fromUtc, fromUtc, toUtc, toUtc, laboratoryId, laboratoryId, query, query],
   );
   return rows;
 });

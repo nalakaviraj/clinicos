@@ -342,7 +342,7 @@ function App() {
     Vitals: permissions['vitals.view'] === true,
     Consultations: permissions['consultations.view'] === true,
     Billing: permissions['billing.view'] === true,
-    Reports: ['reports.patients', 'reports.consultations', 'reports.vitals'].some(key => permissions[key] === true) || authUser.role === 'admin',
+    Reports: ['reports.patients', 'reports.consultations', 'reports.vitals', 'reports.labRegistrations'].some(key => permissions[key] === true) || authUser.role === 'admin',
     Settings: authUser.role === 'admin',
   } : { Dashboard: false, 'Active chart': false, Appointments: false, 'Lab patients': false, Patients: false, Vitals: false, Consultations: false, Billing: false, Reports: false, Settings: false }
   useEffect(() => {
