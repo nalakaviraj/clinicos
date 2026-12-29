@@ -4,7 +4,7 @@ The branch server owns branch writes. It sends each committed outbox event to a 
 
 ## Start the remote receiver
 
-Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, `db/013_remote_clinic_read_models.sql`, and `db/018_remote_clinic_appointments.sql` in order. Set these server-side values and start `npm run remote:dev`:
+Create a separate MySQL database for the remote receiver and apply `db/012_remote_sync_receiver.sql`, `db/013_remote_clinic_read_models.sql`, `db/018_remote_clinic_appointments.sql`, and `db/021_remote_clinic_lab_registrations.sql` in order. Set these server-side values and start `npm run remote:dev`:
 
 - `CLINICOS_REMOTE_MYSQL_URL`: remote receiver database URL.
 - `CLINICOS_REMOTE_ADMIN_TOKEN`: a random secret of at least 32 characters. Use it for enrolling branches and non-browser service clients.
@@ -38,6 +38,7 @@ Remote admin APIs:
 - `GET /api/remote/patients?branchId={uuid}&q={text}&limit=100`: searchable, branch-scoped patient profiles. Omit branchId to search across branches.
 - `GET /api/remote/visits?branchId={uuid}&status={status}&fromDate={date}&toDate={date}&q={text}&limit=100`: searchable and date-filtered visits with patient identity, vitals, and consultation data. Omit branchId to search across branches.
 - `GET /api/remote/appointments?branchId={uuid}&fromDate={date}&toDate={date}&q={text}&limit=100`: searchable and date-filtered appointment schedule records. Omit branchId to search across branches. Appointment writes are accepted only from enrolled branch sync credentials.
+- `GET /api/remote/lab-registrations?branchId={uuid}&fromDate={date}&toDate={date}&q={text}&limit=100`: read-only, searchable lab-patient registrations received from branch outboxes. ID card numbers are excluded from this remote projection.
 - `GET /api/remote/events?branchId={uuid}&projectionStatus=UNSUPPORTED&fromDate={date}&toDate={date}&q={text}&limit=50`: recent event delivery and projection metadata, limited to 200 per request. Clinical payloads are not returned by this endpoint.
 - `POST /api/remote/events/{branchId}/{eventId}/reproject`: retries a stored unsupported event against the current projector and updates its projection status. Already applied events are idempotent; the event payload is never returned to the console.
 

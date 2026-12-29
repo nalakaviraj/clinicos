@@ -755,7 +755,7 @@ app.post("/api/lab-registrations", { preHandler: [requirePermission("labs.regist
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
-    const [laboratories] = await connection.execute("SELECT id FROM clinic_laboratories WHERE id = ? AND branch_id = ? AND is_active = TRUE LIMIT 1 FOR UPDATE", [laboratoryId, branchId]);
+    const [laboratories] = await connection.execute("SELECT id, name FROM clinic_laboratories WHERE id = ? AND branch_id = ? AND is_active = TRUE LIMIT 1 FOR UPDATE", [laboratoryId, branchId]);
     if (!laboratories[0]) { await connection.rollback(); return reply.code(409).send({ error: "Select an active laboratory. Refresh the list if its status changed." }); }
     let patientId = requestedPatientId || null;
     if (patientId) {
@@ -770,6 +770,12 @@ app.post("/api/lab-registrations", { preHandler: [requirePermission("labs.regist
        (id, branch_id, patient_id, laboratory_id, registered_by_id, full_name, identity_number, phone, age, address, test_name)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [id, branchId, patientId, laboratoryId, request.auth.id, fullName, identityNumber || null, phone, age, address, testName],
+    );
+    const payload = { branchId, registrationId: id, patientId, fullName, phone, age, testName, laboratoryName: laboratories[0].name };
+    await connection.execute(
+      `INSERT INTO clinic_outbox (event_id, branch_id, aggregate_type, aggregate_id, aggregate_version, event_type, payload)
+       VALUES (?, ?, 'clinic_lab_registration', ?, 1, 'clinic.lab-registration-created', ?)`,
+      [randomUUID(), branchId, id, JSON.stringify(payload)],
     );
     await writeActivity(connection, request, "LAB_PATIENT_REGISTERED", "lab_registration", id);
     await connection.commit();

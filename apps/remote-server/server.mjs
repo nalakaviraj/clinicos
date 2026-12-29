@@ -179,6 +179,28 @@ async function projectEvent(connection, event) {
     );
     return { status: "APPLIED", error: null };
   }
+  if (eventType === "clinic.lab-registration-created" && aggregateType === "clinic_lab_registration") {
+    const registrationId = text(payload.registrationId, 36);
+    const patientId = text(payload.patientId, 36);
+    const fullName = text(payload.fullName, 191);
+    const phone = text(payload.phone, 10);
+    const age = Number(payload.age);
+    const testName = text(payload.testName, 191);
+    const laboratoryName = text(payload.laboratoryName, 191);
+    if (registrationId !== aggregateId || payload.branchId !== branchId || Number(aggregateVersion) !== 1
+      || (patientId && !uuidPattern.test(patientId)) || !fullName || !/^0[1-9]\d{8}$/.test(phone)
+      || !Number.isSafeInteger(age) || age < 0 || age > 120 || !testName || !laboratoryName) {
+      return projectionError("Lab registration event is missing valid branch, registration, patient or test details.");
+    }
+    await connection.execute(
+      `INSERT INTO remote_clinic_lab_registrations
+       (branch_id, registration_id, patient_id, full_name, phone, age, test_name, laboratory_name, registered_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE registration_id = registration_id`,
+      [branchId, registrationId, patientId || null, fullName, phone, age, testName, laboratoryName, event.occurredAt],
+    );
+    return { status: "APPLIED", error: null };
+  }
   if (!["clinic.vitals-recorded", "clinic.consultation-saved", "clinic.pos-sale-confirmed"].includes(eventType) || aggregateType !== "clinic_visit") {
     return projectionError(`No remote read model is defined for ${eventType}.`);
   }
@@ -398,6 +420,30 @@ app.get("/api/remote/appointments", { preHandler: [requireRemoteAdmin] }, async 
      WHERE (? = '' OR a.branch_id = ?) AND (? = '' OR DATE(a.start_at) >= ?) AND (? = '' OR DATE(a.start_at) <= ?)
        AND (? = '' OR a.appointment_id LIKE ? OR a.patient_id LIKE ? OR p.mrn LIKE ? OR p.first_name LIKE ? OR p.last_name LIKE ?)
      ORDER BY a.start_at DESC LIMIT ?`,
+    [branchId, branchId, fromDate, fromDate, toDate, toDate, q, term, term, term, term, term, limit],
+  );
+  return rows;
+});
+
+app.get("/api/remote/lab-registrations", { preHandler: [requireRemoteAdmin] }, async (request, reply) => {
+  const branchId = String(request.query?.branchId ?? "").trim();
+  const q = text(String(request.query?.q ?? ""), 100);
+  const fromDate = text(String(request.query?.fromDate ?? ""), 10);
+  const toDate = text(String(request.query?.toDate ?? ""), 10);
+  const limit = Number(request.query?.limit ?? 100);
+  if (branchId && !uuidPattern.test(branchId)) return reply.code(400).send({ error: "Branch ID is invalid." });
+  if (!validDateFilter(fromDate) || !validDateFilter(toDate) || (fromDate && toDate && fromDate > toDate)) return reply.code(400).send({ error: "Date range is invalid. Use YYYY-MM-DD and ensure the start is on or before the end." });
+  if (!Number.isInteger(limit) || limit < 1 || limit > 200) return reply.code(400).send({ error: "Limit must be from 1 to 200." });
+  const term = `%${q}%`;
+  const [rows] = await pool.execute(
+    `SELECT r.branch_id AS branchId, r.registration_id AS registrationId, r.patient_id AS patientId,
+       r.full_name AS fullName, r.phone, r.age, r.address, r.test_name AS testName,
+       r.laboratory_name AS laboratoryName, r.registered_at AS registeredAt, b.branch_name AS branchName
+     FROM remote_clinic_lab_registrations r
+     JOIN remote_clinic_branches b ON b.branch_id = r.branch_id
+     WHERE (? = '' OR r.branch_id = ?) AND (? = '' OR DATE(r.registered_at) >= ?) AND (? = '' OR DATE(r.registered_at) <= ?)
+       AND (? = '' OR r.registration_id LIKE ? OR r.full_name LIKE ? OR r.phone LIKE ? OR r.test_name LIKE ? OR r.laboratory_name LIKE ?)
+     ORDER BY r.registered_at DESC LIMIT ?`,
     [branchId, branchId, fromDate, fromDate, toDate, toDate, q, term, term, term, term, term, limit],
   );
   return rows;
