@@ -333,10 +333,7 @@ function App() {
       setServerState('offline'); setNotice('Could not reach the branch server. Consultation was not saved.')
     }
   }
-  const title = view === 'Dashboard' ? `Good morning, ${authUser?.fullName.split(' ')[0] ?? 'there'}` : view === 'Billing' ? 'Billing handoffs' : view
-  const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : view === 'Billing' ? 'Track consultation bills through the existing POS system.' : view === 'Appointments' ? 'Book and track patient appointments at this branch.' : `Manage ${view.toLowerCase()} at this branch.`
-  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
-  const viewAccess: Record<View, boolean> = {
+  const viewAccess: Record<View, boolean> = authUser ? {
     Dashboard: permissions['visits.view'] === true,
     'Active chart': permissions['visits.view'] === true,
     Appointments: permissions['appointments.view'] === true,
@@ -347,13 +344,16 @@ function App() {
     Billing: permissions['billing.view'] === true,
     Reports: ['reports.patients', 'reports.consultations', 'reports.vitals'].some(key => permissions[key] === true) || authUser.role === 'admin',
     Settings: authUser.role === 'admin',
-  }
+  } : { Dashboard: false, 'Active chart': false, Appointments: false, 'Lab patients': false, Patients: false, Vitals: false, Consultations: false, Billing: false, Reports: false, Settings: false }
   useEffect(() => {
-    if (viewAccess[view]) return
+    if (!authUser || viewAccess[view]) return
     setPatients([]); setSelected(null); setShowVitals(false); setShowConsultation(false)
     const nextView = (['Dashboard', 'Active chart', 'Appointments', 'Lab patients', 'Patients', 'Vitals', 'Consultations', 'Billing', 'Reports', 'Settings'] as View[]).find(item => viewAccess[item])
     if (nextView) setView(nextView)
   }, [permissions, authUser, view])
+  const title = view === 'Dashboard' ? `Good morning, ${authUser?.fullName.split(' ')[0] ?? 'there'}` : view === 'Billing' ? 'Billing handoffs' : view
+  const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : view === 'Billing' ? 'Track consultation bills through the existing POS system.' : view === 'Appointments' ? 'Book and track patient appointments at this branch.' : `Manage ${view.toLowerCase()} at this branch.`
+  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
   const visibleNav = nav.map(section => ({ ...section, items: section.items.filter(item => viewAccess[item]) })).filter(section => section.items.length > 0)
   return <div className="app-shell">
     <aside className={`sidebar ${showMenu ? 'mobile-open' : ''}`}>
