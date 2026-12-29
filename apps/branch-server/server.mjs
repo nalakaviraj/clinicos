@@ -1346,6 +1346,31 @@ app.get("/api/reports/consultations", { preHandler: [requirePermission("reports.
   return rows;
 });
 
+app.get("/api/consultations", { preHandler: [requirePermission("consultations.view")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
+  const from = String(request.query?.from ?? "").trim();
+  const to = String(request.query?.to ?? "").trim();
+  const today = todayInTimezone(await getBranchTimezone());
+  if ((from && !isCalendarDate(from)) || (to && !isCalendarDate(to)) || (from && to && from > to) || from > today || to > today) {
+    return reply.code(400).send({ error: "Choose a valid branch-local consultation date range that is not in the future." });
+  }
+  const [rows] = await pool.execute(
+    `SELECT c.id AS consultationId, v.id AS visitId, p.id AS patientId,
+       p.first_name AS firstName, p.last_name AS lastName, p.mrn, v.chart_number AS chartNumber,
+       v.visit_date AS visitDate, v.status, p.assigned_doctor AS doctor, c.diagnosis,
+       c.follow_up_date AS followUpDate, c.is_free_consultation AS isFreeConsultation,
+       c.requires_pos_confirmation AS requiresPosConfirmation, c.created_at AS createdAt
+     FROM clinic_consultations c
+     JOIN clinic_visits v ON v.id = c.visit_id AND v.branch_id = c.branch_id
+     JOIN clinic_patients p ON p.id = v.patient_id AND p.branch_id = v.branch_id
+     WHERE c.branch_id = ? AND (? = '' OR v.visit_date >= ?) AND (? = '' OR v.visit_date <= ?)
+       AND (? = '' OR LOCATE(?, LOWER(CONCAT_WS(' ', p.first_name, p.last_name, p.mrn, v.chart_number, p.assigned_doctor, c.diagnosis))) > 0)
+     ORDER BY v.visit_date DESC, c.created_at DESC LIMIT 200`,
+    [branchId, from, from, to, to, query, query],
+  );
+  return rows;
+});
+
 app.get("/api/patients", { preHandler: [requireAnyPermission("patients.view", "appointments.manage")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim().slice(0, 100).toLowerCase();
   const from = String(request.query?.from ?? "").trim();
