@@ -850,6 +850,14 @@ app.get("/api/medicines", { preHandler: [requirePermission("consultations.save")
   return rows.map((row) => ({ ...row, externalProductId: Number(row.externalProductId), sellingPrice: Number(row.sellingPrice), availableStock: Number(row.availableStock) }));
 });
 
+app.get("/api/medicines/status", { preHandler: [requirePermission("consultations.save")] }, async () => {
+  const [rows] = await pool.execute(
+    "SELECT last_synced_at AS lastSyncedAt, medication_count AS medicationCount, last_status AS lastStatus FROM clinic_medicine_sync_state WHERE branch_id = ? LIMIT 1",
+    [branchId],
+  );
+  return rows[0] ?? { lastSyncedAt: null, medicationCount: 0, lastStatus: null };
+});
+
 app.get("/api/services", { preHandler: [requirePermission("consultations.save")] }, async (request, reply) => {
   const query = String(request.query?.q ?? "").trim();
   if (query.length > 100) return reply.code(400).send({ error: "Service search must be 100 characters or fewer." });
