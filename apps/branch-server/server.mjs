@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { readFile } from "node:fs/promises";
 import { extname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createSocket } from "node:dgram";
 
 const branchId = process.env.CLINICOS_BRANCH_ID;
 const mysqlUrl = process.env.CLINICOS_MYSQL_URL;
@@ -26,6 +27,8 @@ const sessionHours = 8;
 const loginAttempts = new Map();
 let medicineSyncRunning = false;
 let remoteSyncRunning = false;
+let branchDiscoverySocket = null;
+const discoveryRequests = new Map();
 const branchWebOrigins = new Set(String(process.env.CLINICOS_BRANCH_WEB_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean));
 app.register(cors, {
   origin: (origin, callback) => callback(null, !origin || origin === "null" || /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) || branchWebOrigins.has(origin)),
@@ -416,6 +419,46 @@ const requirePosOrStaff = async (request, reply) => {
   if (request.auth?.role === "receptionist" && (await effectivePermissions("receptionist"))["billing.confirm"] === true) return;
   return reply.code(403).send({ error: "A POS callback token or authorized branch staff account is required." });
 };
+
+function startBranchDiscovery() {
+  if (process.env.CLINICOS_LAN_DISCOVERY === "false") return;
+  const discoveryPort = Number(process.env.CLINICOS_DISCOVERY_PORT ?? 3011);
+  if (!Number.isInteger(discoveryPort) || discoveryPort < 1 || discoveryPort > 65535) {
+    app.log.warn("LAN discovery port is invalid; automatic discovery is disabled.");
+    return;
+  }
+  const socket = createSocket("udp4");
+  branchDiscoverySocket = socket;
+  socket.on("error", (error) => {
+    app.log.warn({ err: error }, "LAN discovery is unavailable; clients can still connect by address.");
+    try { socket.close(); } catch {}
+    branchDiscoverySocket = null;
+  });
+  socket.on("message", async (message, remote) => {
+    if (message.toString("utf8") !== "clinicos.discover.v1") return;
+    const now = Date.now();
+    const lastRequest = discoveryRequests.get(remote.address) ?? 0;
+    if (now - lastRequest < 1000) return;
+    if (discoveryRequests.size > 2000) {
+      for (const [address, seenAt] of discoveryRequests) if (now - seenAt > 60_000) discoveryRequests.delete(address);
+    }
+    discoveryRequests.set(remote.address, now);
+    try {
+      const [settings] = await pool.execute("SELECT branch_name AS branchName FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
+      const payload = Buffer.from(JSON.stringify({
+        protocol: "clinicos-branch-v1", branchId,
+        branchName: String(settings[0]?.branchName ?? process.env.CLINICOS_BRANCH_NAME ?? "Clinic branch").slice(0, 160),
+        port,
+      }));
+      socket.send(payload, remote.port, remote.address, (error) => {
+        if (error) app.log.debug({ err: error }, "LAN discovery response was not sent.");
+      });
+    } catch (error) {
+      app.log.warn({ err: error }, "LAN discovery could not read branch settings.");
+    }
+  });
+  socket.bind(discoveryPort, "0.0.0.0", () => app.log.info({ discoveryPort }, "LAN branch discovery is ready"));
+}
 
 app.get("/api/health", async () => ({ ok: true, branchId, mode: "development" }));
 
@@ -2115,5 +2158,13 @@ const remoteSyncTimer = setInterval(() => {
   void dispatchOutboxBatch().catch((error) => app.log.error({ err: error }, "Remote sync worker failed"));
 }, 10_000);
 remoteSyncTimer.unref();
-app.addHook("onClose", async () => { clearInterval(remoteSyncTimer); await pool.end(); });
+app.addHook("onClose", async () => {
+  clearInterval(remoteSyncTimer);
+  if (branchDiscoverySocket) {
+    try { branchDiscoverySocket.close(); } catch {}
+    branchDiscoverySocket = null;
+  }
+  await pool.end();
+});
 await app.listen({ host: address, port });
+startBranchDiscovery();

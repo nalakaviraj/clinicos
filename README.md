@@ -31,7 +31,7 @@ For existing installations, `npm run branch:migrate` applies the ordered branch 
 
 ## Desktop client shell
 
-Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. On a client computer, open “Connect this computer to a branch server” on the sign-in screen, enter the branch server address (for example `http://192.168.1.20:3001`), and use “Check and connect” before signing in.
+Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. On a client computer, open “Connect this computer to a branch server” on the sign-in screen and choose “Find branch servers on this network” to discover a branch server over the local network. Select the correct branch, then use “Check and connect” before signing in. Manual server address entry remains available when discovery is blocked by network settings. The server advertises only its branch ID, branch name and API port over UDP discovery port 3011; staff still authenticate against the branch server.
 
 ## Remote oversight console
 

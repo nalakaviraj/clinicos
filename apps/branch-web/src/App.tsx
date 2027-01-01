@@ -92,6 +92,8 @@ function App() {
   const [loginNotice, setLoginNotice] = useState('')
   const [loginBusy, setLoginBusy] = useState(false)
   const [connectionBusy, setConnectionBusy] = useState(false)
+  const [discoveringBranches, setDiscoveringBranches] = useState(false)
+  const [discoveredBranches, setDiscoveredBranches] = useState<Array<{ branchId: string; branchName: string; address: string }>>([])
 
   useEffect(() => {
     let active = true
@@ -210,6 +212,22 @@ function App() {
     } catch {
       setLoginNotice('Cannot reach the branch server. Check that it is running on this computer.')
     } finally { setLoginBusy(false) }
+  }
+
+  async function discoverBranchServers() {
+    const discover = window.clinicOS?.discoverBranches
+    if (!discover) {
+      setLoginNotice('Automatic branch discovery is available in the desktop client. Enter the server address manually here.')
+      return
+    }
+    setDiscoveringBranches(true); setDiscoveredBranches([]); setLoginNotice('Searching this network for ClinicOS branch servers…')
+    try {
+      const found = await discover()
+      setDiscoveredBranches(found)
+      setLoginNotice(found.length ? `Found ${found.length} branch server${found.length === 1 ? '' : 's'}. Select one, then check and connect.` : 'No branch servers found. Check that both computers are on the same LAN and the branch server is running.')
+    } catch {
+      setLoginNotice('Could not search this network. Enter the branch server address manually.')
+    } finally { setDiscoveringBranches(false) }
   }
 
   async function configureBranchServer(event: FormEvent<HTMLFormElement>) {
@@ -364,7 +382,7 @@ function App() {
   }, [permissions, authUser, view])
   const title = view === 'Dashboard' ? `Good morning, ${authUser?.fullName.split(' ')[0] ?? 'there'}` : view === 'Billing' ? 'Billing handoffs' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : view === 'Billing' ? 'Track consultation bills through the existing POS system.' : view === 'Appointments' ? 'Book and track patient appointments at this branch.' : `Manage ${view.toLowerCase()} at this branch.`
-  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
+  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} onDiscover={discoverBranchServers} discoveredBranches={discoveredBranches} discovering={discoveringBranches} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
   const visibleNav = nav.map(section => ({ ...section, items: section.items.filter(item => viewAccess[item]) })).filter(section => section.items.length > 0)
   return <div className="app-shell">
     <aside className={`sidebar ${showMenu ? 'mobile-open' : ''}`}>
@@ -394,6 +412,6 @@ function App() {
       </div><div className="dialog-actions consultation-actions"><button type="button" className="secondary" onClick={() => setShowConsultation(false)}>Cancel</button><button className="primary" type="submit">Save consultation →</button></div></form></div></div>}
   </div>
 }
-function LoginPage({onSubmit,onConfigure,busy,connectionBusy,branchApi,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onConfigure:(event:FormEvent<HTMLFormElement>)=>void;busy:boolean;connectionBusy:boolean;branchApi:string;notice:string}){return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="alert">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form><details className="login-server-config"><summary>Connect this computer to a branch server</summary><p>Enter the address provided by your branch administrator.</p><form onSubmit={onConfigure}><label>Branch server address<input name="branchServerUrl" type="url" defaultValue={branchApi} placeholder="http://192.168.1.20:3001" required /></label><button className="secondary login-submit" type="submit" disabled={connectionBusy}>{connectionBusy ? 'Checking server…' : 'Check and connect'}</button></form></details><small>Use an account created by your branch administrator.</small></section></main>}
+function LoginPage({onSubmit,onConfigure,onDiscover,discoveredBranches,discovering,busy,connectionBusy,branchApi,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onConfigure:(event:FormEvent<HTMLFormElement>)=>void;onDiscover:()=>void;discoveredBranches:Array<{branchId:string;branchName:string;address:string}>;discovering:boolean;busy:boolean;connectionBusy:boolean;branchApi:string;notice:string}){const [selectedAddress,setSelectedAddress]=useState(branchApi);return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="status">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form><details className="login-server-config"><summary>Connect this computer to a branch server</summary><p>Find a server on this local network or enter its address.</p>{window.clinicOS?.desktop && <><button className="secondary login-submit" type="button" onClick={onDiscover} disabled={discovering}>{discovering?'Searching local network…':'Find branch servers on this network'}</button>{discoveredBranches.length>0&&<div className="discovered-branches" aria-label="Discovered branch servers">{discoveredBranches.map(server=><button type="button" className={`discovered-branch${selectedAddress===server.address?' selected':''}`} key={server.branchId} onClick={()=>setSelectedAddress(server.address)}><strong>{server.branchName}</strong><span>{server.address}</span></button>)}</div>}</>}<form onSubmit={onConfigure}><label>Branch server address<input name="branchServerUrl" type="url" value={selectedAddress} onChange={event=>setSelectedAddress(event.target.value)} placeholder="http://192.168.1.20:3001" required /></label><button className="secondary login-submit" type="submit" disabled={connectionBusy}>{connectionBusy ? 'Checking server…' : 'Check and connect'}</button></form></details><small>Use an account created by your branch administrator.</small></section></main>}
 function Stat({label,value,detail,icon,tone}:{label:string;value:number;detail:string;icon:string;tone:string}){return <div className="stat"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}<span>↗</span></div><div className="stat-detail">{detail}</div></div>}
 export default App
