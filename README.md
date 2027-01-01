@@ -25,7 +25,7 @@ Run `npm install` and `npm run dev`, then open the local address printed by Vite
 
 ## Branch server preflight
 
-Save the branch server values in the ignored `.env.branch.local` file, then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and migration columns, and initial administrator setup. It does not print database credentials or change the database. Fix any reported items before running `npm run branch:lan`.
+Save the branch server values in the ignored `.env.branch.local` file. Point `CLINICOS_MYSQL_URL` at an empty branch database and run `npm run branch:migrate` to apply the branch migrations in order. It skips remote-only migrations, records checksums, and stops for manual review if it finds a partially applied migration. On an already-complete manually migrated development database, it records the current schema without changing Clinic data. Then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and migration columns, and initial administrator setup without printing database credentials. Fix any reported items before running `npm run branch:lan`.
 
 ## Desktop client shell
 
