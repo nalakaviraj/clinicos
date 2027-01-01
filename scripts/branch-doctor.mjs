@@ -7,6 +7,14 @@ const requiredTables = [
   "clinic_activity_log", "clinic_appointments", "clinic_appointment_reminders", "clinic_laboratories",
   "clinic_lab_registrations", "clinic_services",
 ];
+const requiredColumns = {
+  clinic_visits: ["visit_date", "status", "version"],
+  clinic_outbox: ["aggregate_version", "delivery_status", "locked_until", "next_attempt_at", "last_error"],
+  clinic_patients: ["version", "identity_type", "identity_number", "date_of_birth", "gender"],
+  clinic_prescription_items: ["external_product_id", "service_price", "service_id"],
+  clinic_appointments: ["start_at", "end_at", "status", "version"],
+  clinic_medicine_sync_state: ["last_synced_at", "medication_count", "last_status", "last_error"],
+};
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 let healthy = true;
 
@@ -39,6 +47,17 @@ if (uuidPattern.test(branchId) && /^mysql:\/\//i.test(mysqlUrl)) {
     const missingTables = requiredTables.filter((table) => !presentTables.has(table));
     if (missingTables.length) fail(`Clinic schema is incomplete. Apply the missing branch migrations; tables not found: ${missingTables.join(", ")}.`);
     else ok(`Clinic schema is present (${requiredTables.length} required tables).`);
+
+    if (missingTables.length === 0) {
+      const missingColumns = [];
+      for (const [table, required] of Object.entries(requiredColumns)) {
+        const [columns] = await connection.query(`SHOW COLUMNS FROM \`${table}\``);
+        const present = new Set(columns.map((column) => column.Field));
+        for (const column of required) if (!present.has(column)) missingColumns.push(`${table}.${column}`);
+      }
+      if (missingColumns.length) fail(`Clinic schema migrations are incomplete. Required columns not found: ${missingColumns.join(", ")}.`);
+      else ok("Required columns from the latest Clinic migrations are present.");
+    }
 
     if (presentTables.has("clinic_users")) {
       const [users] = await connection.execute(

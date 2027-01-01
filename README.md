@@ -25,7 +25,7 @@ Run `npm install` and `npm run dev`, then open the local address printed by Vite
 
 ## Branch server preflight
 
-Save the branch server values in the ignored `.env.branch.local` file, then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and initial administrator setup. It does not print database credentials or change the database. Fix any reported items before running `npm run branch:lan`.
+Save the branch server values in the ignored `.env.branch.local` file, then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and migration columns, and initial administrator setup. It does not print database credentials or change the database. Fix any reported items before running `npm run branch:lan`.
 
 ## Desktop client shell
 
