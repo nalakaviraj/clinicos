@@ -25,7 +25,9 @@ Run `npm install` and `npm run dev`, then open the local address printed by Vite
 
 ## Branch server preflight
 
-Save the branch server values in the ignored `.env.branch.local` file. Point `CLINICOS_MYSQL_URL` at an empty branch database and run `npm run branch:migrate` to apply the branch migrations in order. It skips remote-only migrations, records checksums, and stops for manual review if it finds a partially applied migration. On an already-complete manually migrated development database, it records the current schema without changing Clinic data. Then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and migration columns, and initial administrator setup without printing database credentials. Fix any reported items before running `npm run branch:lan`.
+For an interactive first-run setup, run `npm run branch:setup`. It asks for branch details, a connection URL to an existing MySQL database, and the first administrator account. Passwords and the database URL are masked while entering them; setup writes a private `.env.branch.local`, runs the ordered branch migrations, and checks the configuration. It does not install MySQL or overwrite an existing config. Start the development LAN preview with `npm run branch:lan`; after its first successful start creates the admin account, remove the temporary `CLINICOS_ADMIN_*` entries from `.env.branch.local`. Keep the remaining database connection file private.
+
+For existing installations, `npm run branch:migrate` applies the ordered branch migrations to an empty database, records checksums, and stops for manual review if it finds a partially applied migration. On a complete manually migrated development database, it records the current schema without changing Clinic data. `npm run branch:doctor` checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and migration columns, and initial administrator setup.
 
 ## Desktop client shell
 

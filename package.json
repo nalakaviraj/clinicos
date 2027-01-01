@@ -14,6 +14,7 @@
     "branch:lan": "node --env-file-if-exists=.env.branch.local scripts/branch-lan.mjs",
     "branch:doctor": "node --env-file-if-exists=.env.branch.local scripts/branch-doctor.mjs",
     "branch:migrate": "node --env-file-if-exists=.env.branch.local scripts/branch-migrate.mjs",
+    "branch:setup": "node scripts/branch-setup.mjs",
     "remote:ui": "npm run dev --workspace remote-web",
     "remote:build": "npm run build --workspace remote-web",
     "branch:dev": "node apps/branch-server/server.mjs",
