@@ -1,0 +1,73 @@
+import mysql from "mysql2/promise";
+
+const requiredTables = [
+  "clinic_visits", "clinic_outbox", "clinic_patients", "clinic_vitals", "clinic_consultations",
+  "clinic_prescription_items", "clinic_branch_settings", "clinic_users", "clinic_sessions",
+  "clinic_patient_changes", "clinic_medicines", "clinic_medicine_sync_state", "clinic_role_permissions",
+  "clinic_activity_log", "clinic_appointments", "clinic_appointment_reminders", "clinic_laboratories",
+  "clinic_lab_registrations", "clinic_services",
+];
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+let healthy = true;
+
+function ok(message) { console.log(`OK  ${message}`); }
+function warn(message) { console.log(`NOTE ${message}`); }
+function fail(message) { console.error(`FIX ${message}`); healthy = false; }
+
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 10)) {
+  fail("Node.js 22.10 or newer is required for the branch server.");
+} else {
+  ok(`Node.js ${process.versions.node}`);
+}
+
+const branchId = String(process.env.CLINICOS_BRANCH_ID ?? "").trim();
+const mysqlUrl = String(process.env.CLINICOS_MYSQL_URL ?? "").trim();
+if (!uuidPattern.test(branchId)) fail("Set CLINICOS_BRANCH_ID to the branch UUID from branch setup.");
+else ok("Branch ID is present and valid.");
+if (!mysqlUrl || !/^mysql:\/\//i.test(mysqlUrl)) fail("Set CLINICOS_MYSQL_URL to the branch MySQL connection URL.");
+
+if (uuidPattern.test(branchId) && /^mysql:\/\//i.test(mysqlUrl)) {
+  let connection;
+  try {
+    connection = await mysql.createConnection({ uri: mysqlUrl, connectTimeout: 5000, timezone: "Z" });
+    await connection.query("SELECT 1");
+    ok("MySQL connection works.");
+
+    const [tableRows] = await connection.query("SHOW TABLES");
+    const presentTables = new Set(tableRows.map((row) => Object.values(row)[0]));
+    const missingTables = requiredTables.filter((table) => !presentTables.has(table));
+    if (missingTables.length) fail(`Clinic schema is incomplete. Apply the missing branch migrations; tables not found: ${missingTables.join(", ")}.`);
+    else ok(`Clinic schema is present (${requiredTables.length} required tables).`);
+
+    if (presentTables.has("clinic_users")) {
+      const [users] = await connection.execute(
+        "SELECT COUNT(*) AS activeAdmins FROM clinic_users WHERE branch_id = ? AND role = 'admin' AND active = TRUE",
+        [branchId],
+      );
+      if (Number(users[0]?.activeAdmins ?? 0) > 0) ok("An active branch administrator exists.");
+      else if (String(process.env.CLINICOS_ADMIN_EMAIL ?? "").trim() && String(process.env.CLINICOS_ADMIN_PASSWORD ?? "").length >= 12) {
+        ok("First administrator credentials are configured for server bootstrap.");
+      } else {
+        fail("No active branch administrator exists. Set CLINICOS_ADMIN_EMAIL and a CLINICOS_ADMIN_PASSWORD of at least 12 characters for the first server start.");
+      }
+    }
+
+    if (presentTables.has("clinic_branch_settings")) {
+      const [settings] = await connection.execute("SELECT branch_name AS branchName FROM clinic_branch_settings WHERE branch_id = ? LIMIT 1", [branchId]);
+      if (settings.length) ok("Branch settings exist for this branch ID.");
+      else warn("No saved branch settings exist yet; the server will use its configured branch name and timezone until an admin saves Settings.");
+    }
+  } catch {
+    fail("Could not connect to MySQL or inspect the Clinic schema. Check the database service, database name, and credentials; values are not printed here.");
+  } finally {
+    if (connection) await connection.end().catch(() => {});
+  }
+}
+
+if (!process.env.CLINICOS_REMOTE_SYNC_URL || !process.env.CLINICOS_REMOTE_SYNC_TOKEN) {
+  warn("Remote oversight is not configured. The branch can still run locally; cloud delivery will wait for configuration.");
+}
+
+console.log(healthy ? "\nBranch preflight passed." : "\nBranch preflight found setup items to fix.");
+process.exitCode = healthy ? 0 : 1;

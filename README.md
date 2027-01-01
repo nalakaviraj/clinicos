@@ -23,6 +23,10 @@ This repository contains the starting product contract, Clinic domain/persistenc
 
 Run `npm install` and `npm run dev`, then open the local address printed by Vite (normally `http://127.0.0.1:5173/`). Staff must sign in through the branch server before the dashboard or Clinic APIs can be used. The renderer keeps the session token in per-tab `sessionStorage`; the server stores only its hash. Continue using synthetic records while workflows and security are being validated.
 
+## Branch server preflight
+
+Save the branch server values in the ignored `.env.branch.local` file, then run `npm run branch:doctor` before starting the server. The read-only preflight checks Node.js version, branch ID, MySQL connectivity, required Clinic tables and initial administrator setup. It does not print database credentials or change the database. Fix any reported items before running `npm run branch:lan`.
+
 ## Desktop client shell
 
 Run `npm install` and then `npm run desktop:dev` to launch the same interface in a native Electron window. The shell keeps Node access out of the renderer and enables context isolation and sandboxing. It loads the built local interface when `npm run desktop` is used. On a client computer, open “Connect this computer to a branch server” on the sign-in screen, enter the branch server address (for example `http://192.168.1.20:3001`), and use “Check and connect” before signing in.
