@@ -30,6 +30,12 @@
 
 Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_AND_INTEGRATION_MAP.md` and `apps/web/src/lib/patientId.ts`; see migration `db/014_clinic_patient_identity.sql`.
 
+## ClinicOS implementation: personal account settings
+
+| Action | Actor | Validation | Saved effect |
+| --- | --- | --- | --- |
+| Update own profile or password | Signed-in staff member | Name required, up to 160 characters. Current password required and verified. New password optional; if present, 12–200 characters. | Update own account only, write an activity entry, and revoke the user’s other active sessions after password change. Keep current session active.
+
 ## ClinicOS implementation: branch service catalogue
 
 | Action | Actor / permission | Rule | Saved effect and POS handoff |

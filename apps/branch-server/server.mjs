@@ -462,6 +462,36 @@ app.post("/api/auth/login", async (request, reply) => {
 
 app.get("/api/auth/me", async (request) => ({ user: request.auth }));
 
+app.patch("/api/auth/me", async (request, reply) => {
+  const fullName = String(request.body?.fullName ?? "").trim().replace(/\s+/g, " ");
+  const currentPassword = String(request.body?.currentPassword ?? "");
+  const newPassword = request.body?.newPassword === undefined ? "" : String(request.body.newPassword);
+  if (!fullName || fullName.length > 160 || !currentPassword || currentPassword.length > 200 || newPassword && (newPassword.length < 12 || newPassword.length > 200)) {
+    return reply.code(400).send({ error: "Enter your name and current password. A new password must be at least 12 characters." });
+  }
+  const [users] = await pool.execute("SELECT password_hash AS passwordHash FROM clinic_users WHERE id = ? AND branch_id = ? AND active = TRUE LIMIT 1", [request.auth.id, branchId]);
+  if (!users[0] || !(await verifyPassword(currentPassword, users[0].passwordHash))) {
+    return reply.code(401).send({ error: "Current password is incorrect." });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    if (newPassword) {
+      await connection.execute("UPDATE clinic_users SET full_name = ?, password_hash = ? WHERE id = ? AND branch_id = ?", [fullName, await hashPassword(newPassword), request.auth.id, branchId]);
+      await connection.execute("DELETE FROM clinic_sessions WHERE user_id = ? AND branch_id = ? AND token_hash <> ?", [request.auth.id, branchId, request.sessionTokenHash]);
+    } else {
+      await connection.execute("UPDATE clinic_users SET full_name = ? WHERE id = ? AND branch_id = ?", [fullName, request.auth.id, branchId]);
+    }
+    await writeActivity(connection, request, newPassword ? "ACCOUNT_PASSWORD_CHANGED" : "ACCOUNT_PROFILE_UPDATED", "staff", request.auth.id);
+    await connection.commit();
+    return { user: { ...request.auth, fullName } };
+  } catch (error) {
+    await connection.rollback();
+    request.log.error({ err: error }, "Personal account settings update failed");
+    return reply.code(500).send({ error: "Account settings could not be saved." });
+  } finally { connection.release(); }
+});
+
 app.get("/api/auth/permissions", async (request) => ({ permissions: await effectivePermissions(request.auth.role) }));
 
 app.get("/api/branch", async () => {
