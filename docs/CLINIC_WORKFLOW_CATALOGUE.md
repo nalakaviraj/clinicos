@@ -30,6 +30,13 @@
 
 Existing source behavior was checked in `docs/clinicOS/ATLANTIC_AS_IS_BUSINESS_AND_INTEGRATION_MAP.md` and `apps/web/src/lib/patientId.ts`; see migration `db/014_clinic_patient_identity.sql`.
 
+## ClinicOS implementation: branch service catalogue
+
+| Action | Actor / permission | Rule | Saved effect and POS handoff |
+| --- | --- | --- | --- |
+| Maintain service | Branch admin | Name required, up to 191 characters; optional branch-unique code up to 64; price Rs 0–1,000,000 with at most two decimals. Edit uses a version check. Deactivate rather than delete to retain history. | Store the branch service catalogue and audit entry. |
+| Add service to consultation | Doctor with consultation-save permission | Choose an active local service. The API rechecks activity and ignores client-supplied price/name, resolving the catalogue values at save time. | Store service ID and price snapshot on the prescription item. Send the resolved item and price to POS; older saved items retain their original price after catalogue edits. |
+
 ## ClinicOS implementation: lab-only registration
 
 | Action | Actor / permission | Input and matching rules | Saved effect and failure behavior |

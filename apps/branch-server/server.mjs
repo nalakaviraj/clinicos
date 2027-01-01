@@ -820,6 +820,85 @@ app.get("/api/medicines", { preHandler: [requirePermission("consultations.save")
   return rows.map((row) => ({ ...row, externalProductId: Number(row.externalProductId), sellingPrice: Number(row.sellingPrice), availableStock: Number(row.availableStock) }));
 });
 
+app.get("/api/services", { preHandler: [requirePermission("consultations.save")] }, async (request, reply) => {
+  const query = String(request.query?.q ?? "").trim();
+  if (query.length > 100) return reply.code(400).send({ error: "Service search must be 100 characters or fewer." });
+  const escaped = query.replace(/[\\%_]/g, "\\$&");
+  const [rows] = await pool.execute(
+    `SELECT id, name, code, price FROM clinic_services
+     WHERE branch_id = ? AND is_active = TRUE
+       AND (? = '' OR name LIKE ? OR COALESCE(code, '') LIKE ?)
+     ORDER BY name LIMIT 100`,
+    [branchId, query, `%${escaped}%`, `%${escaped}%`],
+  );
+  return rows.map((row) => ({ ...row, price: Number(row.price) }));
+});
+
+app.get("/api/settings/services", { preHandler: [requireRoles("admin")] }, async () => {
+  const [rows] = await pool.execute(
+    `SELECT id, name, code, price, is_active AS isActive, version FROM clinic_services
+     WHERE branch_id = ? ORDER BY is_active DESC, name`, [branchId],
+  );
+  return rows.map((row) => ({ ...row, price: Number(row.price), isActive: Boolean(row.isActive), version: Number(row.version) }));
+});
+
+app.post("/api/settings/services", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const name = String(request.body?.name ?? "").trim();
+  const code = String(request.body?.code ?? "").trim().toUpperCase();
+  const price = Number(request.body?.price);
+  const isActive = request.body?.isActive !== false;
+  if (!name || name.length > 191 || code.length > 64 || !Number.isFinite(price) || price < 0 || price > 1_000_000 || Math.round(price * 100) !== price * 100 || request.body?.isActive !== undefined && typeof request.body.isActive !== "boolean") {
+    return reply.code(400).send({ error: "Enter a service name (191 characters max), optional code (64 max), and price from Rs 0 to Rs 1,000,000 with up to two decimals." });
+  }
+  const id = randomUUID();
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.execute("INSERT INTO clinic_services (id, branch_id, name, code, price, is_active) VALUES (?, ?, ?, ?, ?, ?)", [id, branchId, name, code || null, price, isActive]);
+    await writeActivity(connection, request, "SERVICE_CREATED", "service", id);
+    await connection.commit();
+    return reply.code(201).send({ id, name, code: code || null, price, isActive, version: 1 });
+  } catch (error) {
+    await connection.rollback();
+    if (error?.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A service with this code already exists at this branch." });
+    request.log.error({ err: error }, "Service creation failed");
+    return reply.code(500).send({ error: "Service could not be created." });
+  } finally { connection.release(); }
+});
+
+app.patch("/api/settings/services/:serviceId", { preHandler: [requireRoles("admin")] }, async (request, reply) => {
+  const name = String(request.body?.name ?? "").trim();
+  const code = String(request.body?.code ?? "").trim().toUpperCase();
+  const price = Number(request.body?.price);
+  const isActive = request.body?.isActive;
+  const version = Number(request.body?.version);
+  if (!uuidPattern.test(request.params.serviceId) || !name || name.length > 191 || code.length > 64 || !Number.isFinite(price) || price < 0 || price > 1_000_000 || Math.round(price * 100) !== price * 100 || typeof isActive !== "boolean" || !Number.isInteger(version) || version < 1) {
+    return reply.code(400).send({ error: "Enter valid service details and active status." });
+  }
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [result] = await connection.execute(
+      `UPDATE clinic_services SET name = ?, code = ?, price = ?, is_active = ?, version = version + 1
+       WHERE id = ? AND branch_id = ? AND version = ?`,
+      [name, code || null, price, isActive, request.params.serviceId, branchId, version],
+    );
+    if (!result.affectedRows) {
+      const [rows] = await connection.execute("SELECT id FROM clinic_services WHERE id = ? AND branch_id = ?", [request.params.serviceId, branchId]);
+      await connection.rollback();
+      return reply.code(rows[0] ? 409 : 404).send({ error: rows[0] ? "This service changed elsewhere. Refresh and try again." : "Service was not found at this branch." });
+    }
+    await writeActivity(connection, request, "SERVICE_UPDATED", "service", request.params.serviceId);
+    await connection.commit();
+    return { id: request.params.serviceId, name, code: code || null, price, isActive, version: version + 1 };
+  } catch (error) {
+    await connection.rollback();
+    if (error?.code === "ER_DUP_ENTRY") return reply.code(409).send({ error: "A service with this code already exists at this branch." });
+    request.log.error({ err: error }, "Service update failed");
+    return reply.code(500).send({ error: "Service could not be updated." });
+  } finally { connection.release(); }
+});
+
 app.get("/api/settings/medicine-sync", { preHandler: [requireRoles("admin")] }, async () => {
   const [rows] = await pool.execute(
     "SELECT last_synced_at AS lastSyncedAt, medication_count AS medicationCount, last_status AS lastStatus, last_error AS lastError FROM clinic_medicine_sync_state WHERE branch_id = ? LIMIT 1",
@@ -1248,8 +1327,9 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requirePermission("
     quantity: Number(item?.quantity), instructions: String(item?.instructions ?? "").trim(),
     servicePrice: item?.servicePrice === null || item?.servicePrice === undefined || item?.servicePrice === "" ? null : Number(item.servicePrice),
     externalProductId: item?.externalProductId === null || item?.externalProductId === undefined || item?.externalProductId === "" ? null : Number(item.externalProductId),
+    serviceId: item?.serviceId ? String(item.serviceId) : null,
   }));
-  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500 || item.externalProductId !== null && (!Number.isSafeInteger(item.externalProductId) || item.externalProductId <= 0) || item.servicePrice !== null && (!Number.isFinite(item.servicePrice) || item.servicePrice <= 0 || item.servicePrice > 1_000_000 || Math.round(item.servicePrice * 100) !== item.servicePrice * 100))) {
+  if (normalizedItems.some((item) => !item.medicationName || item.medicationName.length > 180 || !item.dose || item.dose.length > 120 || !item.frequency || item.frequency.length > 120 || !Number.isInteger(item.durationDays) || item.durationDays < 1 || !Number.isInteger(item.quantity) || item.quantity < 1 || item.instructions.length > 500 || item.externalProductId !== null && (!Number.isSafeInteger(item.externalProductId) || item.externalProductId <= 0) || item.servicePrice !== null && (!Number.isFinite(item.servicePrice) || item.servicePrice < 0 || item.servicePrice === 0 && !item.serviceId || item.servicePrice > 1_000_000 || Math.round(item.servicePrice * 100) !== item.servicePrice * 100))) {
     return reply.code(400).send({ error: "Each medicine needs a name, dose, frequency, positive whole-day duration and positive whole-number quantity." });
   }
   const linkedProductIds = [...new Set(normalizedItems.map((item) => item.externalProductId).filter((id) => id !== null))];
@@ -1263,7 +1343,29 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requirePermission("
     if (linkedProductIds.some((id) => !activeProducts.has(id))) return reply.code(409).send({ error: "A selected medicine is no longer active in the Billing catalogue. Refresh the catalogue and choose it again." });
     for (const item of normalizedItems) if (item.externalProductId !== null) item.medicationName = activeProducts.get(item.externalProductId);
   }
-  if (normalizedItems.filter((item) => item.servicePrice !== null).length > 1) return reply.code(400).send({ error: "Only one custom treatment/service charge may be added per prescription." });
+  const linkedServiceIds = [...new Set(normalizedItems.map((item) => item.serviceId).filter(Boolean))];
+  if (normalizedItems.some((item) => item.serviceId && (!uuidPattern.test(item.serviceId) || item.externalProductId !== null))) {
+    return reply.code(400).send({ error: "A service item cannot also be a Billing medicine." });
+  }
+  if (linkedServiceIds.length) {
+    const placeholders = linkedServiceIds.map(() => "?").join(",");
+    const [services] = await pool.execute(
+      `SELECT id, name, price FROM clinic_services WHERE branch_id = ? AND is_active = TRUE AND id IN (${placeholders})`,
+      [branchId, ...linkedServiceIds],
+    );
+    const activeServices = new Map(services.map((service) => [service.id, service]));
+    if (linkedServiceIds.some((id) => !activeServices.has(id))) return reply.code(409).send({ error: "A selected service is no longer active. Refresh the service list and select it again." });
+    for (const item of normalizedItems) if (item.serviceId) {
+      const service = activeServices.get(item.serviceId);
+      item.medicationName = service.name;
+      item.servicePrice = Number(service.price);
+      item.dose = "1 service";
+      item.frequency = "once";
+      item.durationDays = 1;
+      item.quantity = 1;
+    }
+  }
+  if (normalizedItems.filter((item) => item.serviceId === null && item.servicePrice !== null).length > 1) return reply.code(400).send({ error: "Only one custom treatment/service charge may be added per prescription." });
   if (normalizedItems.length > 0 && !requiresPos) {
     return reply.code(400).send({ error: "A visit with prescribed medicines must be sent to POS for billing confirmation." });
   }
@@ -1331,8 +1433,8 @@ app.post("/api/visits/:visitId/consultation", { preHandler: [requirePermission("
     }
     for (const item of normalizedItems) {
       await connection.execute(
-        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions, service_price, external_product_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null, item.servicePrice, item.externalProductId],
+        "INSERT INTO clinic_prescription_items (id, consultation_id, medication_name, dose, frequency, duration_days, quantity, instructions, service_price, external_product_id, service_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [randomUUID(), consultationId, item.medicationName, item.dose, item.frequency, item.durationDays, item.quantity, item.instructions || null, item.servicePrice, item.externalProductId, item.serviceId],
       );
     }
     await connection.execute(
@@ -1391,14 +1493,15 @@ app.get("/api/pos/handoffs", { preHandler: [requirePermission("billing.view")] }
   const placeholders = ids.map(() => "?").join(",");
   const [items] = await pool.execute(
     `SELECT consultation_id AS consultationId, external_product_id AS externalProductId, medication_name AS medicationName,
-      dose, frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice
+      dose, frequency, duration_days AS durationDays, quantity, instructions, service_price AS servicePrice,
+      service_id AS serviceId
      FROM clinic_prescription_items WHERE consultation_id IN (${placeholders}) ORDER BY id`,
     ids,
   );
   const byConsultation = new Map();
   for (const item of items) {
     const collection = byConsultation.get(item.consultationId) ?? [];
-    collection.push({ externalProductId: item.externalProductId, medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
+    collection.push({ externalProductId: item.externalProductId, serviceId: item.serviceId, medicationName: item.medicationName, dose: item.dose, frequency: item.frequency, durationDays: item.durationDays, quantity: item.quantity, instructions: item.instructions, servicePrice: item.servicePrice });
     byConsultation.set(item.consultationId, collection);
   }
   return handoffs.map((handoff) => ({ ...handoff, isFreeConsultation: Boolean(handoff.isFreeConsultation), prescriptionItems: byConsultation.get(handoff.consultationId) ?? [] }));
