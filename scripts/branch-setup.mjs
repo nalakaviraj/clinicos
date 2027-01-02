@@ -1,9 +1,10 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { access, chmod, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
-import mysql from "mysql2/promise";
+import { checkBranchSetup } from "./branch-doctor.mjs";
+import { migrateBranchDatabase } from "./branch-migrate.mjs";
+import { provisionLocalDatabase } from "./provision-branch-database.mjs";
 
 const configPath = ".env.branch.local";
 
@@ -61,48 +62,6 @@ function envLine(name, value) {
   return `${name}=${JSON.stringify(value)}`;
 }
 
-async function run(script) {
-  const env = { ...process.env };
-  for (const key of ["CLINICOS_BRANCH_ID", "CLINICOS_BRANCH_NAME", "CLINICOS_TIMEZONE", "CLINICOS_MYSQL_URL", "CLINICOS_ADMIN_EMAIL", "CLINICOS_ADMIN_NAME", "CLINICOS_ADMIN_PASSWORD"]) delete env[key];
-  const child = spawn(process.execPath, ["--env-file-if-exists=.env.branch.local", script], { stdio: "inherit", env });
-  const code = await new Promise((resolve, reject) => {
-    child.once("error", reject);
-    child.once("exit", (status) => resolve(status ?? 1));
-  });
-  if (code !== 0) throw new Error(`${script} did not pass. Review the messages above; setup values were kept in ${configPath}.`);
-}
-
-async function provisionLocalDatabase(adminUrl, databaseName, serviceUser) {
-  if (!/^mysql:\/\//i.test(adminUrl)) throw new Error("Database administrator URL must start with mysql://.");
-  if (!/^[A-Za-z][A-Za-z0-9_]{0,62}$/.test(databaseName)) throw new Error("Database name must start with a letter and contain only letters, numbers, or underscores.");
-  if (!/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(serviceUser)) throw new Error("Database account name must start with a letter and contain only letters, numbers, or underscores.");
-  const administrator = new URL(adminUrl);
-  if (!administrator.hostname || administrator.search || administrator.hash) throw new Error("Enter a local MySQL administrator URL without extra query options.");
-  if (!['127.0.0.1', 'localhost'].includes(administrator.hostname)) throw new Error("For branch setup, the database administrator URL must point to this computer (localhost).");
-
-  const connection = await mysql.createConnection({ uri: adminUrl, connectTimeout: 5000, multipleStatements: false });
-  const servicePassword = randomBytes(32).toString("base64url");
-  try {
-    const [databases] = await connection.execute("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ? LIMIT 1", [databaseName]);
-    const [accounts] = await connection.execute("SELECT User FROM mysql.user WHERE User = ? AND Host = 'localhost' LIMIT 1", [serviceUser]);
-    if (databases.length) throw new Error("That database already exists. Choose a new empty database name.");
-    if (accounts.length) throw new Error("That local database account already exists. Choose a new account name.");
-    const quotedDatabase = `\`${databaseName}\``;
-    const quotedUser = `\`${serviceUser}\`@'localhost'`;
-    await connection.query(`CREATE DATABASE ${quotedDatabase} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
-    await connection.query(`CREATE USER ${quotedUser} IDENTIFIED BY ${connection.escape(servicePassword)}`);
-    await connection.query(`GRANT ALL PRIVILEGES ON ${quotedDatabase}.* TO ${quotedUser}`);
-
-    const appUrl = new URL(`mysql://${administrator.hostname}:${administrator.port || 3306}/${databaseName}`);
-    appUrl.username = serviceUser;
-    appUrl.password = servicePassword;
-    appUrl.searchParams.set("charset", "utf8mb4");
-    return appUrl.toString();
-  } finally {
-    await connection.end();
-  }
-}
-
 try {
   let exists = false;
   try { await access(configPath); exists = true; } catch {}
@@ -144,8 +103,16 @@ try {
   if (process.platform !== "win32") await chmod(configPath, 0o600);
   console.log(`\nCreated protected local configuration at ${configPath}. Password values were masked while entering them.`);
 
-  await run("scripts/branch-migrate.mjs");
-  await run("scripts/branch-doctor.mjs");
+  await migrateBranchDatabase(mysqlUrl, (message) => console.log(message));
+  const preflight = await checkBranchSetup({
+    branchId,
+    mysqlUrl,
+    adminEmail: email,
+    adminPassword: password,
+    remoteUrl: process.env.CLINICOS_REMOTE_SYNC_URL,
+    remoteToken: process.env.CLINICOS_REMOTE_SYNC_TOKEN,
+  }, (message) => console.log(message));
+  if (!preflight.healthy) throw new Error(`Branch preflight found setup items to fix. Review the messages above; values were kept in ${configPath}.`);
   console.log("\nBranch setup is ready. Start the development LAN preview with npm run branch:lan.");
   console.log("After the first server start creates the administrator, remove CLINICOS_ADMIN_EMAIL, CLINICOS_ADMIN_NAME, and CLINICOS_ADMIN_PASSWORD from the configuration file.");
 } catch (error) {

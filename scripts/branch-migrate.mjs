@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import mysql from "mysql2/promise";
 
 const migrationFiles = [
@@ -27,27 +27,15 @@ const coreColumns = {
   clinic_appointments: ["start_at", "end_at", "status", "version"],
   clinic_medicine_sync_state: ["last_synced_at", "medication_count", "last_status", "last_error"],
 };
-const mysqlUrl = String(process.env.CLINICOS_MYSQL_URL ?? "").trim();
 const table = "clinic_schema_migrations";
 const migrationsDirectory = fileURLToPath(new URL("../db/", import.meta.url));
 
-if (!/^mysql:\/\//i.test(mysqlUrl)) {
-  console.error("Set CLINICOS_MYSQL_URL to an existing, empty branch MySQL database before running migrations.");
-  process.exit(1);
-}
-
-const migrations = await Promise.all(migrationFiles.map(async (name) => {
-  const source = await readFile(join(migrationsDirectory, name), "utf8");
-  return { id: name.replace(/\.sql$/, ""), source, checksum: createHash("sha256").update(source).digest("hex") };
-}));
-const connection = await mysql.createConnection({ uri: mysqlUrl, multipleStatements: true, connectTimeout: 5000, timezone: "Z" });
-
-async function listTables() {
+async function listTables(connection) {
   const [rows] = await connection.query("SHOW FULL TABLES WHERE Table_type = 'BASE TABLE'");
   return rows.map((row) => String(Object.values(row)[0]));
 }
 
-async function hasCompleteClinicSchema(tables) {
+async function hasCompleteClinicSchema(connection, tables) {
   if (!coreTables.every((name) => tables.includes(name))) return false;
   for (const [name, required] of Object.entries(coreColumns)) {
     const [rows] = await connection.query(`SHOW COLUMNS FROM \`${name}\``);
@@ -57,36 +45,47 @@ async function hasCompleteClinicSchema(tables) {
   return true;
 }
 
-try {
-  await connection.query("SELECT 1");
-  const tables = await listTables();
-  const existingTracker = tables.includes(table);
-  const appTables = tables.filter((name) => name !== table);
-  const [trackedMigrations] = existingTracker
-    ? await connection.query(`SELECT migration_id FROM ${table} LIMIT 1`)
-    : [[]];
-  const adoptExistingSchema = trackedMigrations.length === 0 && appTables.length > 0;
-  if (adoptExistingSchema && !(await hasCompleteClinicSchema(appTables))) {
-    throw new Error("This database already contains Clinic tables but the current schema is incomplete. Review the database before applying migrations; no migration tracking table or SQL migration was added.");
-  }
+export async function migrateBranchDatabase(mysqlUrl, onProgress = () => {}) {
+  const url = String(mysqlUrl ?? "").trim();
+  if (!/^mysql:\/\//i.test(url)) throw new Error("Set CLINICOS_MYSQL_URL to an existing, empty branch MySQL database before running migrations.");
+  const migrations = await Promise.all(migrationFiles.map(async (name) => {
+    const source = await readFile(join(migrationsDirectory, name), "utf8");
+    return { id: name.replace(/\.sql$/, ""), source, checksum: createHash("sha256").update(source).digest("hex") };
+  }));
+  const connection = await mysql.createConnection({ uri: url, multipleStatements: true, connectTimeout: 5000, timezone: "Z" });
 
-  await connection.query(`CREATE TABLE IF NOT EXISTS ${table} (
-    migration_id VARCHAR(80) PRIMARY KEY,
-    checksum CHAR(64) NOT NULL,
-    status ENUM('RUNNING', 'APPLIED', 'FAILED') NOT NULL,
-    started_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-    applied_at TIMESTAMP(3) NULL
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-
-  if (adoptExistingSchema) {
-    for (const migration of migrations) {
-      await connection.execute(
-        `INSERT INTO ${table} (migration_id, checksum, status, applied_at) VALUES (?, ?, 'APPLIED', CURRENT_TIMESTAMP(3))`,
-        [migration.id, migration.checksum],
-      );
+  try {
+    await connection.query("SELECT 1");
+    const tables = await listTables(connection);
+    const existingTracker = tables.includes(table);
+    const appTables = tables.filter((name) => name !== table);
+    const [trackedMigrations] = existingTracker
+      ? await connection.query(`SELECT migration_id FROM ${table} LIMIT 1`)
+      : [[]];
+    const adoptExistingSchema = trackedMigrations.length === 0 && appTables.length > 0;
+    if (adoptExistingSchema && !(await hasCompleteClinicSchema(connection, appTables))) {
+      throw new Error("This database already contains Clinic tables but the current schema is incomplete. Review the database before applying migrations; no migration tracking table or SQL migration was added.");
     }
-    console.log(`Existing complete Clinic schema recorded; ${migrations.length} branch migrations were marked applied without changing Clinic data.`);
-  } else {
+
+    await connection.query(`CREATE TABLE IF NOT EXISTS ${table} (
+      migration_id VARCHAR(80) PRIMARY KEY,
+      checksum CHAR(64) NOT NULL,
+      status ENUM('RUNNING', 'APPLIED', 'FAILED') NOT NULL,
+      started_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      applied_at TIMESTAMP(3) NULL
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+
+    if (adoptExistingSchema) {
+      for (const migration of migrations) {
+        await connection.execute(
+          `INSERT INTO ${table} (migration_id, checksum, status, applied_at) VALUES (?, ?, 'APPLIED', CURRENT_TIMESTAMP(3))`,
+          [migration.id, migration.checksum],
+        );
+      }
+      onProgress(`Existing complete Clinic schema recorded; ${migrations.length} branch migrations were marked applied without changing Clinic data.`);
+      return { count: migrations.length, adoptedExistingSchema: true };
+    }
+
     for (const migration of migrations) {
       const [rows] = await connection.execute(`SELECT checksum, status FROM ${table} WHERE migration_id = ? LIMIT 1`, [migration.id]);
       if (rows[0]?.status === "APPLIED") {
@@ -99,17 +98,25 @@ try {
       try {
         await connection.query(migration.source);
         await connection.execute(`UPDATE ${table} SET status = 'APPLIED', applied_at = CURRENT_TIMESTAMP(3) WHERE migration_id = ?`, [migration.id]);
-        console.log(`Applied ${migration.id}.`);
+        onProgress(`Applied ${migration.id}.`);
       } catch (error) {
         await connection.execute(`UPDATE ${table} SET status = 'FAILED' WHERE migration_id = ?`, [migration.id]).catch(() => {});
         throw new Error(`Migration ${migration.id} failed. Review the database before retrying; it was not rerun. (${error instanceof Error ? error.message : "database error"})`);
       }
     }
-    console.log(`\nBranch schema is current (${migrations.length} migrations).`);
+    onProgress(`Branch schema is current (${migrations.length} migrations).`);
+    return { count: migrations.length, adoptedExistingSchema: false };
+  } finally {
+    await connection.end().catch(() => {});
   }
-} catch (error) {
-  console.error(error instanceof Error ? error.message : "Branch migrations could not be applied.");
-  process.exitCode = 1;
-} finally {
-  await connection.end().catch(() => {});
+}
+
+const runningAsCli = process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+if (runningAsCli) {
+  try {
+    await migrateBranchDatabase(process.env.CLINICOS_MYSQL_URL, (message) => console.log(message));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "Branch migrations could not be applied.");
+    process.exitCode = 1;
+  }
 }

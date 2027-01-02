@@ -50,6 +50,7 @@
       "apps/branch-web/dist/**/*",
       "db/**/*.sql",
       "scripts/branch-*.mjs",
+      "scripts/provision-branch-database.mjs",
       "scripts/setup-database-windows.ps1",
       "package.json"
     ],
