@@ -400,7 +400,7 @@ function App() {
       setSelected(updated); setShowVitals(false)
       setNotice(`Vitals saved. ${result.doctorToken} entered the doctor queue.`)
     } catch {
-      setServerState('offline'); setNotice('Could not reach the branch server. Vitals were not saved.')
+      setServerState('offline'); setNotice('Connection was lost during the Vitals save. The branch may have saved it; reconnect and submit again to confirm the result. Repeated saves are handled safely.')
     }
   }
   async function saveConsultation(event: FormEvent<HTMLFormElement>) {
@@ -442,7 +442,7 @@ function App() {
       setSelected(updated); setShowConsultation(false)
       setNotice(stage === 'Awaiting POS' ? 'Consultation saved. Visit is waiting for POS.' : 'No-charge consultation saved and visit completed.')
     } catch {
-      setServerState('offline'); setNotice('Could not reach the branch server. Consultation was not saved.')
+      setServerState('offline'); setNotice('Connection was lost during the consultation save. The branch may have saved it; reconnect and submit again to confirm the result. Repeated saves are handled safely.')
     }
   }
   const viewAccess: Record<View, boolean> = authUser ? {
