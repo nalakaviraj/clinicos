@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { access, chmod, writeFile } from "node:fs/promises";
+import { access, chmod, unlink, writeFile } from "node:fs/promises";
 import readline from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 import { checkBranchSetup } from "./branch-doctor.mjs";
@@ -84,35 +84,44 @@ try {
   if (!branchName || branchName.length > 160 || !adminName || adminName.length > 160) throw new Error("Branch and administrator names are required and must be 160 characters or fewer.");
   try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { throw new Error("Enter a valid IANA time zone, such as Asia/Colombo."); }
 
-  const mysqlUrl = await provisionLocalDatabase(databaseAdminUrl, databaseName, databaseUser);
+  const provisioned = await provisionLocalDatabase(databaseAdminUrl, databaseName, databaseUser);
+  let configWritten = false;
 
-  const contents = [
-    "# Local ClinicOS branch configuration. Keep this file private.",
-    envLine("CLINICOS_BRANCH_ID", branchId),
-    envLine("CLINICOS_BRANCH_NAME", branchName),
-    envLine("CLINICOS_TIMEZONE", timezone),
-    envLine("CLINICOS_MYSQL_URL", mysqlUrl),
-    envLine("CLINICOS_ADMIN_EMAIL", email.toLowerCase()),
-    envLine("CLINICOS_ADMIN_NAME", adminName),
-    envLine("CLINICOS_ADMIN_PASSWORD", password),
-    "CLINICOS_SERVER_HOST=0.0.0.0",
-    "CLINICOS_SERVE_WEB=true",
-    "",
-  ].join("\n");
-  await writeFile(configPath, contents, { flag: "wx", mode: 0o600 });
-  if (process.platform !== "win32") await chmod(configPath, 0o600);
-  console.log(`\nCreated protected local configuration at ${configPath}. Password values were masked while entering them.`);
+  try {
+    const contents = [
+      "# Local ClinicOS branch configuration. Keep this file private.",
+      envLine("CLINICOS_BRANCH_ID", branchId),
+      envLine("CLINICOS_BRANCH_NAME", branchName),
+      envLine("CLINICOS_TIMEZONE", timezone),
+      envLine("CLINICOS_MYSQL_URL", provisioned.mysqlUrl),
+      envLine("CLINICOS_ADMIN_EMAIL", email.toLowerCase()),
+      envLine("CLINICOS_ADMIN_NAME", adminName),
+      envLine("CLINICOS_ADMIN_PASSWORD", password),
+      "CLINICOS_SERVER_HOST=0.0.0.0",
+      "CLINICOS_SERVE_WEB=true",
+      "",
+    ].join("\n");
+    await writeFile(configPath, contents, { flag: "wx", mode: 0o600 });
+    configWritten = true;
+    if (process.platform !== "win32") await chmod(configPath, 0o600);
+    console.log(`\nCreated protected local configuration at ${configPath}. Password values were masked while entering them.`);
 
-  await migrateBranchDatabase(mysqlUrl, (message) => console.log(message));
-  const preflight = await checkBranchSetup({
-    branchId,
-    mysqlUrl,
-    adminEmail: email,
-    adminPassword: password,
-    remoteUrl: process.env.CLINICOS_REMOTE_SYNC_URL,
-    remoteToken: process.env.CLINICOS_REMOTE_SYNC_TOKEN,
-  }, (message) => console.log(message));
-  if (!preflight.healthy) throw new Error(`Branch preflight found setup items to fix. Review the messages above; values were kept in ${configPath}.`);
+    await migrateBranchDatabase(provisioned.mysqlUrl, (message) => console.log(message));
+    const preflight = await checkBranchSetup({
+      branchId,
+      mysqlUrl: provisioned.mysqlUrl,
+      adminEmail: email,
+      adminPassword: password,
+      remoteUrl: process.env.CLINICOS_REMOTE_SYNC_URL,
+      remoteToken: process.env.CLINICOS_REMOTE_SYNC_TOKEN,
+    }, (message) => console.log(message));
+    if (!preflight.healthy) throw new Error("Branch preflight found setup items to fix. Review the messages above, then correct the issue and rerun setup.");
+  } catch (error) {
+    if (configWritten) await unlink(configPath).catch(() => {});
+    try { await provisioned.rollback(); }
+    catch { throw new Error("Branch setup failed and automatic database cleanup could not finish. Review the fresh database and local account before retrying."); }
+    throw error;
+  }
   console.log("\nBranch setup is ready. Start the development LAN preview with npm run branch:lan.");
   console.log("After the first server start creates the administrator, remove CLINICOS_ADMIN_EMAIL, CLINICOS_ADMIN_NAME, and CLINICOS_ADMIN_PASSWORD from the configuration file.");
 } catch (error) {

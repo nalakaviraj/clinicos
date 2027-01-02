@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkBranchSetup } from "../../scripts/branch-doctor.mjs";
@@ -116,23 +116,29 @@ export async function setupLocalBranch(input, configPath, onProgress = () => {})
 
   const branchId = randomUUID();
   onProgress("Creating a fresh local database and restricted app account…");
-  const mysqlUrl = await provisionLocalDatabase(values.databaseAdminUrl, values.databaseName, values.databaseUser);
-  onProgress("Applying the ordered ClinicOS database migrations…");
-  await migrateBranchDatabase(mysqlUrl, onProgress);
-  onProgress("Checking the branch database and administrator setup…");
-  const preflight = await checkBranchSetup({
-    branchId,
-    mysqlUrl,
-    adminEmail: values.email,
-    adminPassword: values.adminPassword,
-  }, onProgress);
-  if (!preflight.healthy) throw new Error("Branch preflight found setup items to fix. Review the messages above.");
+  const provisioned = await provisionLocalDatabase(values.databaseAdminUrl, values.databaseName, values.databaseUser);
+  try {
+    onProgress("Applying the ordered ClinicOS database migrations…");
+    await migrateBranchDatabase(provisioned.mysqlUrl, onProgress);
+    onProgress("Checking the branch database and administrator setup…");
+    const preflight = await checkBranchSetup({
+      branchId,
+      mysqlUrl: provisioned.mysqlUrl,
+      adminEmail: values.email,
+      adminPassword: values.adminPassword,
+    }, onProgress);
+    if (!preflight.healthy) throw new Error("Branch preflight found setup items to fix. Review the messages above.");
+  } catch (error) {
+    try { await provisioned.rollback(); }
+    catch { throw new Error("Branch setup failed and automatic database cleanup could not finish. Review the fresh database and local account before retrying."); }
+    throw error;
+  }
 
   const config = {
     CLINICOS_BRANCH_ID: branchId,
     CLINICOS_BRANCH_NAME: values.branchName,
     CLINICOS_TIMEZONE: values.timezone,
-    CLINICOS_MYSQL_URL: mysqlUrl,
+    CLINICOS_MYSQL_URL: provisioned.mysqlUrl,
     CLINICOS_ADMIN_EMAIL: values.email,
     CLINICOS_ADMIN_NAME: values.adminName,
     CLINICOS_ADMIN_PASSWORD: values.adminPassword,
@@ -145,8 +151,17 @@ export async function setupLocalBranch(input, configPath, onProgress = () => {})
     "CLINICOS_SERVE_WEB=true",
     "",
   ].join("\n");
-  await writeFile(configPath, contents, { flag: "wx", mode: 0o600 });
-  if (process.platform !== "win32") await chmod(configPath, 0o600);
+  let configWritten = false;
+  try {
+    await writeFile(configPath, contents, { flag: "wx", mode: 0o600 });
+    configWritten = true;
+    if (process.platform !== "win32") await chmod(configPath, 0o600);
+  } catch (error) {
+    if (configWritten) await unlink(configPath).catch(() => {});
+    try { await provisioned.rollback(); }
+    catch { throw new Error("Branch setup failed and automatic database cleanup could not finish. Review the fresh database and local account before retrying."); }
+    throw error;
+  }
   onProgress("Starting the local branch server…");
   await startBranchServer(config, values);
   await removeBootstrapCredentials(configPath, contents);

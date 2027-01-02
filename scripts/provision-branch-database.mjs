@@ -11,22 +11,45 @@ export async function provisionLocalDatabase(adminUrl, databaseName, serviceUser
 
   const connection = await mysql.createConnection({ uri: adminUrl, connectTimeout: 5000, multipleStatements: false });
   const servicePassword = randomBytes(32).toString("base64url");
+  let databaseCreated = false;
+  let accountCreated = false;
+  const quotedDatabase = `\`${databaseName}\``;
+  const quotedUser = `\`${serviceUser}\`@'localhost'`;
+
+  async function rollback() {
+    const cleanup = await mysql.createConnection({ uri: adminUrl, connectTimeout: 5000, multipleStatements: false });
+    let cleanupError;
+    try {
+      if (accountCreated) await cleanup.query(`DROP USER IF EXISTS ${quotedUser}`).catch((error) => { cleanupError = error; });
+      if (databaseCreated) await cleanup.query(`DROP DATABASE IF EXISTS ${quotedDatabase}`).catch((error) => { cleanupError ??= error; });
+    } finally {
+      await cleanup.end();
+    }
+    if (cleanupError) throw cleanupError;
+  }
+
   try {
     const [databases] = await connection.execute("SELECT SCHEMA_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = ? LIMIT 1", [databaseName]);
     const [accounts] = await connection.execute("SELECT User FROM mysql.user WHERE User = ? AND Host = 'localhost' LIMIT 1", [serviceUser]);
     if (databases.length) throw new Error("That database already exists. Choose a new empty database name.");
     if (accounts.length) throw new Error("That local database account already exists. Choose a new account name.");
-    const quotedDatabase = `\`${databaseName}\``;
-    const quotedUser = `\`${serviceUser}\`@'localhost'`;
     await connection.query(`CREATE DATABASE ${quotedDatabase} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
+    databaseCreated = true;
     await connection.query(`CREATE USER ${quotedUser} IDENTIFIED BY ${connection.escape(servicePassword)}`);
+    accountCreated = true;
     await connection.query(`GRANT ALL PRIVILEGES ON ${quotedDatabase}.* TO ${quotedUser}`);
 
     const appUrl = new URL(`mysql://${administrator.hostname}:${administrator.port || 3306}/${databaseName}`);
     appUrl.username = serviceUser;
     appUrl.password = servicePassword;
     appUrl.searchParams.set("charset", "utf8mb4");
-    return appUrl.toString();
+    return { mysqlUrl: appUrl.toString(), rollback };
+  } catch (error) {
+    if (databaseCreated || accountCreated) {
+      try { await rollback(); }
+      catch { throw new Error("Database setup stopped and automatic cleanup could not finish. Review this fresh database and local account before retrying."); }
+    }
+    throw error;
   } finally {
     await connection.end();
   }
