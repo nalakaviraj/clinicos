@@ -17,6 +17,7 @@
     "branch:doctor": "node --env-file-if-exists=.env.branch.local scripts/branch-doctor.mjs",
     "branch:migrate": "node --env-file-if-exists=.env.branch.local scripts/branch-migrate.mjs",
     "branch:setup": "node scripts/branch-setup.mjs",
+    "database:install:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-database-windows.ps1",
     "remote:ui": "npm run dev --workspace remote-web",
     "remote:build": "npm run build --workspace remote-web",
     "branch:dev": "node apps/branch-server/server.mjs",
@@ -49,6 +50,7 @@
       "apps/branch-web/dist/**/*",
       "db/**/*.sql",
       "scripts/branch-*.mjs",
+      "scripts/setup-database-windows.ps1",
       "package.json"
     ],
     "win": {

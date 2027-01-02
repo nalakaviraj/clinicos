@@ -1,0 +1,54 @@
+$ErrorActionPreference = 'Stop'
+
+if ($env:OS -ne 'Windows_NT') {
+  throw 'This command is only for Windows branch computers.'
+}
+
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+  $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
+  $elevated = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+  exit $elevated.ExitCode
+}
+
+$knownServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object {
+  $_.Name -in @('MariaDB', 'MySQL') -or $_.DisplayName -match 'MariaDB|MySQL'
+})
+
+if ($knownServices.Count -eq 0) {
+  $winget = Get-Command 'winget.exe' -ErrorAction SilentlyContinue
+  if (-not $winget) {
+    throw 'WinGet is not available on this computer. Install MariaDB Server from its official Windows MSI, then run this command again.'
+  }
+
+  Write-Host 'Starting the MariaDB Server installer. In its setup window, create the database instance, keep TCP port 3306 enabled, install it as a service, and set a strong root password.'
+  & $winget.Source install --id MariaDB.Server --exact --source winget --interactive --accept-source-agreements --accept-package-agreements
+  if ($LASTEXITCODE -ne 0) {
+    throw "MariaDB installation did not finish successfully (exit code $LASTEXITCODE)."
+  }
+
+  $deadline = (Get-Date).AddSeconds(60)
+  do {
+    $knownServices = @(Get-Service -ErrorAction SilentlyContinue | Where-Object {
+      $_.Name -in @('MariaDB', 'MySQL') -or $_.DisplayName -match 'MariaDB|MySQL'
+    })
+    if ($knownServices.Count -gt 0) { break }
+    Start-Sleep -Seconds 2
+  } while ((Get-Date) -lt $deadline)
+}
+
+if ($knownServices.Count -eq 0) {
+  throw 'No MariaDB or MySQL Windows service was found after installation. Reopen the installer and select Database instance and Install as service.'
+}
+
+$service = $knownServices | Select-Object -First 1
+if ($service.Status -ne 'Running') {
+  Start-Service -Name $service.Name
+  $service = Get-Service -Name $service.Name
+}
+if ($service.Status -ne 'Running') {
+  throw "Database service '$($service.Name)' did not start. Check Windows Services and the MariaDB error log."
+}
+
+Write-Host "Database service '$($service.Name)' is running. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:3306/mysql, including the password you set in the installer."
