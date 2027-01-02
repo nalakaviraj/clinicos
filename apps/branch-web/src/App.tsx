@@ -94,6 +94,24 @@ function App() {
   const [connectionBusy, setConnectionBusy] = useState(false)
   const [discoveringBranches, setDiscoveringBranches] = useState(false)
   const [discoveredBranches, setDiscoveredBranches] = useState<Array<{ branchId: string; branchName: string; address: string }>>([])
+  const [localBranchConfigured, setLocalBranchConfigured] = useState(false)
+  const [localServerError, setLocalServerError] = useState('')
+  const [setupBusy, setSetupBusy] = useState(false)
+  const [localServerRetryBusy, setLocalServerRetryBusy] = useState(false)
+  const [setupProgress, setSetupProgress] = useState('')
+  const [databaseInstallBusy, setDatabaseInstallBusy] = useState(false)
+  const [databaseServiceReady, setDatabaseServiceReady] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    window.clinicOS?.localBranchStatus().then(status => {
+      if (!active) return
+      setLocalBranchConfigured(status.configured)
+      setLocalServerError(status.error)
+      if (status.error) setLoginNotice(`The saved local branch server did not start: ${status.error}`)
+    }).catch(() => {})
+    return () => { active = false }
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -228,6 +246,65 @@ function App() {
     } catch {
       setLoginNotice('Could not search this network. Enter the branch server address manually.')
     } finally { setDiscoveringBranches(false) }
+  }
+
+  async function setupLocalBranch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const setup = window.clinicOS?.setupLocalBranch
+    if (!setup) return
+    const form = new FormData(event.currentTarget)
+    const payload = {
+      branchName: String(form.get('branchName') ?? '').trim(),
+      timezone: String(form.get('timezone') ?? '').trim(),
+      databaseAdminUrl: String(form.get('databaseAdminUrl') ?? '').trim(),
+      databaseName: String(form.get('databaseName') ?? '').trim(),
+      databaseUser: String(form.get('databaseUser') ?? '').trim(),
+      adminEmail: String(form.get('adminEmail') ?? '').trim(),
+      adminName: String(form.get('adminName') ?? '').trim(),
+      adminPassword: String(form.get('adminPassword') ?? ''),
+    }
+    setSetupBusy(true); setLoginNotice(''); setSetupProgress('Preparing local branch…')
+    const unsubscribe = window.clinicOS?.onSetupProgress(message => setSetupProgress(message))
+    try {
+      const result = await setup(payload)
+      localStorage.setItem('clinicos_branch_api_url', 'http://127.0.0.1:3001')
+      setLocalBranchConfigured(true)
+      setLocalServerError('')
+      setLoginNotice(`Branch server “${result.branchName}” is ready. Sign in with the administrator account you created.`)
+      setSetupProgress('Setup complete. You can now sign in.')
+    } catch (error) {
+      setLoginNotice(error instanceof Error ? error.message : 'Local branch setup could not be completed.')
+    } finally {
+      unsubscribe?.()
+      setSetupBusy(false)
+    }
+  }
+
+  async function retryLocalBranchServer() {
+    const retry = window.clinicOS?.retryLocalBranch
+    if (!retry) return
+    setLocalServerRetryBusy(true); setLoginNotice('Starting the saved local branch server…')
+    try {
+      await retry()
+      setLocalServerError('')
+      setLoginNotice('Local branch server is ready. Sign in with your branch administrator account.')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Local branch server did not start.'
+      setLocalServerError(message); setLoginNotice(message)
+    } finally { setLocalServerRetryBusy(false) }
+  }
+
+  async function installLocalDatabase() {
+    const install = window.clinicOS?.installLocalDatabase
+    if (!install) return
+    setDatabaseInstallBusy(true); setLoginNotice(''); setSetupProgress('Checking the local database service…')
+    try {
+      await install()
+      setDatabaseServiceReady(true)
+      setSetupProgress('Database service is ready. Enter its root connection URL below.')
+    } catch (error) {
+      setLoginNotice(error instanceof Error ? error.message : 'Database installation could not be completed.')
+    } finally { setDatabaseInstallBusy(false) }
   }
 
   async function configureBranchServer(event: FormEvent<HTMLFormElement>) {
@@ -382,7 +459,7 @@ function App() {
   }, [permissions, authUser, view])
   const title = view === 'Dashboard' ? `Good morning, ${authUser?.fullName.split(' ')[0] ?? 'there'}` : view === 'Billing' ? 'Billing handoffs' : view
   const subtitle = view === 'Dashboard' ? 'Here is what is happening at your branch today.' : view === 'Active chart' ? 'Follow every visit from reception through consultation.' : view === 'Billing' ? 'Track consultation bills through the existing POS system.' : view === 'Appointments' ? 'Book and track patient appointments at this branch.' : `Manage ${view.toLowerCase()} at this branch.`
-  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} onDiscover={discoverBranchServers} discoveredBranches={discoveredBranches} discovering={discoveringBranches} busy={loginBusy || authChecking} connectionBusy={connectionBusy} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
+  if (authChecking || !authToken || !authUser) return <LoginPage onSubmit={signIn} onConfigure={configureBranchServer} onDiscover={discoverBranchServers} onSetup={setupLocalBranch} onInstallDatabase={installLocalDatabase} onRetryLocalServer={retryLocalBranchServer} discoveredBranches={discoveredBranches} discovering={discoveringBranches} busy={loginBusy || authChecking} connectionBusy={connectionBusy} setupBusy={setupBusy} databaseInstallBusy={databaseInstallBusy} localServerRetryBusy={localServerRetryBusy} databaseServiceReady={databaseServiceReady} setupProgress={setupProgress} localBranchConfigured={localBranchConfigured} localServerError={localServerError} branchApi={branchApi} notice={loginNotice || (serverState === 'offline' && authToken ? 'Branch server is offline. Reconnect to verify your session.' : '')} />
   const visibleNav = nav.map(section => ({ ...section, items: section.items.filter(item => viewAccess[item]) })).filter(section => section.items.length > 0)
   return <div className="app-shell">
     <aside className={`sidebar ${showMenu ? 'mobile-open' : ''}`}>
@@ -412,6 +489,12 @@ function App() {
       </div><div className="dialog-actions consultation-actions"><button type="button" className="secondary" onClick={() => setShowConsultation(false)}>Cancel</button><button className="primary" type="submit">Save consultation →</button></div></form></div></div>}
   </div>
 }
-function LoginPage({onSubmit,onConfigure,onDiscover,discoveredBranches,discovering,busy,connectionBusy,branchApi,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onConfigure:(event:FormEvent<HTMLFormElement>)=>void;onDiscover:()=>void;discoveredBranches:Array<{branchId:string;branchName:string;address:string}>;discovering:boolean;busy:boolean;connectionBusy:boolean;branchApi:string;notice:string}){const [selectedAddress,setSelectedAddress]=useState(branchApi);return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="status">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form><details className="login-server-config"><summary>Connect this computer to a branch server</summary><p>Find a server on this local network or enter its address.</p>{window.clinicOS?.desktop && <><button className="secondary login-submit" type="button" onClick={onDiscover} disabled={discovering}>{discovering?'Searching local network…':'Find branch servers on this network'}</button>{discoveredBranches.length>0&&<div className="discovered-branches" aria-label="Discovered branch servers">{discoveredBranches.map(server=><button type="button" className={`discovered-branch${selectedAddress===server.address?' selected':''}`} key={server.branchId} onClick={()=>setSelectedAddress(server.address)}><strong>{server.branchName}</strong><span>{server.address}</span></button>)}</div>}</>}<form onSubmit={onConfigure}><label>Branch server address<input name="branchServerUrl" type="url" value={selectedAddress} onChange={event=>setSelectedAddress(event.target.value)} placeholder="http://192.168.1.20:3001" required /></label><button className="secondary login-submit" type="submit" disabled={connectionBusy}>{connectionBusy ? 'Checking server…' : 'Check and connect'}</button></form></details><small>Use an account created by your branch administrator.</small></section></main>}
+function LoginPage({onSubmit,onConfigure,onDiscover,onSetup,onInstallDatabase,onRetryLocalServer,discoveredBranches,discovering,busy,connectionBusy,setupBusy,databaseInstallBusy,localServerRetryBusy,databaseServiceReady,setupProgress,localBranchConfigured,localServerError,branchApi,notice}:{onSubmit:(event:FormEvent<HTMLFormElement>)=>void;onConfigure:(event:FormEvent<HTMLFormElement>)=>void;onDiscover:()=>void;onSetup:(event:FormEvent<HTMLFormElement>)=>void;onInstallDatabase:()=>void;onRetryLocalServer:()=>void;discoveredBranches:Array<{branchId:string;branchName:string;address:string}>;discovering:boolean;busy:boolean;connectionBusy:boolean;setupBusy:boolean;databaseInstallBusy:boolean;localServerRetryBusy:boolean;databaseServiceReady:boolean;setupProgress:string;localBranchConfigured:boolean;localServerError:string;branchApi:string;notice:string}){
+  const [selectedAddress,setSelectedAddress]=useState(branchApi)
+  return <main className="login-shell"><section className="login-card"><div className="brand-mark login-mark">✚</div><div className="login-eyebrow">CLINIC BRANCH WORKSPACE</div><h1>{busy ? 'Checking your session' : 'Welcome back'}</h1><p>{busy ? 'Connecting securely to the branch server…' : 'Sign in with your branch staff account.'}</p>{notice && <div className="login-notice" role="status">{notice}</div>}<form onSubmit={onSubmit}><label>Email address<input name="email" type="email" autoComplete="username" required maxLength={254} /></label><label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={200} /></label><button className="primary login-submit" disabled={busy} type="submit">{busy ? 'Please wait…' : 'Sign in'}</button></form>
+    {window.clinicOS?.desktop && localBranchConfigured && localServerError && <details className="login-server-config" open><summary>Local branch server needs attention</summary><p>{localServerError}</p><button className="secondary login-submit" type="button" onClick={onRetryLocalServer} disabled={localServerRetryBusy}>{localServerRetryBusy?'Starting local server…':'Retry local server startup'}</button></details>}
+    {window.clinicOS?.desktop && !localBranchConfigured && <details className="login-server-config" open><summary>Set up this computer as a branch server</summary><p>Use this computer as your local clinic server. Install MariaDB as a Windows service, then create a fresh ClinicOS database and administrator.</p><button className="secondary login-submit" type="button" onClick={onInstallDatabase} disabled={databaseInstallBusy || window.clinicOS.platform !== 'win32'}>{databaseInstallBusy?'Opening database installer…':databaseServiceReady?'Check database service again':'Install or check database service'}</button>{window.clinicOS.platform!=='win32'&&<small className="setup-platform-note">The guided database installer is currently available on Windows. An existing local MySQL/MariaDB service can still be configured below.</small>}<form onSubmit={onSetup}><label>Branch name<input name="branchName" required maxLength={160} defaultValue="Clinic branch" /></label><label>Time zone<input name="timezone" required defaultValue="Asia/Colombo" /></label><label>Local database administrator URL<input name="databaseAdminUrl" type="password" autoComplete="off" placeholder="mysql://root:password@127.0.0.1:3306/mysql" required /></label><div className="form-grid setup-db-grid"><label>New database name<input name="databaseName" required defaultValue="clinicos_branch" pattern="[A-Za-z][A-Za-z0-9_]{0,62}" /></label><label>Local app account<input name="databaseUser" required defaultValue="clinicos_app" pattern="[A-Za-z][A-Za-z0-9_]{0,31}" /></label></div><div className="setup-divider"/><label>Administrator name<input name="adminName" required maxLength={160} defaultValue="Branch Administrator" /></label><label>Administrator email<input name="adminEmail" type="email" autoComplete="username" required maxLength={254} /></label><label>Administrator password<input name="adminPassword" type="password" autoComplete="new-password" required minLength={12} maxLength={200} /></label><button className="primary login-submit" type="submit" disabled={setupBusy}>{setupBusy?'Setting up local branch…':'Set up branch server'}</button>{setupProgress && <div className="setup-progress" role="status">{setupProgress}</div>}</form></details>}
+    <details className="login-server-config"><summary>Connect this computer to a branch server</summary><p>Find a server on this local network or enter its address.</p>{window.clinicOS?.desktop && <><button className="secondary login-submit" type="button" onClick={onDiscover} disabled={discovering}>{discovering?'Searching local network…':'Find branch servers on this network'}</button>{discoveredBranches.length>0&&<div className="discovered-branches" aria-label="Discovered branch servers">{discoveredBranches.map(server=><button type="button" className={`discovered-branch${selectedAddress===server.address?' selected':''}`} key={server.branchId} onClick={()=>setSelectedAddress(server.address)}><strong>{server.branchName}</strong><span>{server.address}</span></button>)}</div>}</>}<form onSubmit={onConfigure}><label>Branch server address<input name="branchServerUrl" type="url" value={selectedAddress} onChange={event=>setSelectedAddress(event.target.value)} placeholder="http://192.168.1.20:3001" required /></label><button className="secondary login-submit" type="submit" disabled={connectionBusy}>{connectionBusy ? 'Checking server…' : 'Check and connect'}</button></form></details><small>Use an account created by your branch administrator.</small></section></main>
+}
 function Stat({label,value,detail,icon,tone}:{label:string;value:number;detail:string;icon:string;tone:string}){return <div className="stat"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}<span>↗</span></div><div className="stat-detail">{detail}</div></div>}
 export default App

@@ -54,6 +54,12 @@
       "scripts/setup-database-windows.ps1",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "scripts/setup-database-windows.ps1",
+        "to": "setup-database-windows.ps1"
+      }
+    ],
     "win": {
       "target": [
         {

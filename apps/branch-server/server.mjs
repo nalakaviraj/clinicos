@@ -2168,3 +2168,4 @@ app.addHook("onClose", async () => {
 });
 await app.listen({ host: address, port });
 startBranchDiscovery();
+export { app };
