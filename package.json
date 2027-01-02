@@ -1,5 +1,7 @@
 {
   "name": "clinicos",
+  "version": "0.1.0",
+  "description": "ClinicOS local branch workspace",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -43,7 +45,10 @@
     },
     "files": [
       "apps/desktop/**/*",
+      "apps/branch-server/**/*",
       "apps/branch-web/dist/**/*",
+      "db/**/*.sql",
+      "scripts/branch-*.mjs",
       "package.json"
     ],
     "win": {
