@@ -75,4 +75,16 @@ if (-not $portReady) {
   throw "Database service '$($service.Name)' is running but port $databasePort is not accepting local connections after 60 seconds. Check the MariaDB instance configuration and confirm TCP port $databasePort is enabled."
 }
 
-Write-Host "Database service '$($service.Name)' is accepting local connections on port $databasePort. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:$databasePort/mysql, including the password you set in the installer."
+$firewallRules = @(
+  @{ Name = 'ClinicOS Branch API (Private LAN)'; Protocol = 'TCP'; Port = 3001 },
+  @{ Name = 'ClinicOS Branch Discovery (Private LAN)'; Protocol = 'UDP'; Port = 3011 }
+)
+foreach ($rule in $firewallRules) {
+  $existingRule = Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
+  if ($existingRule) {
+    $existingRule | Remove-NetFirewallRule
+  }
+  New-NetFirewallRule -DisplayName $rule.Name -Direction Inbound -Action Allow -Protocol $rule.Protocol -LocalPort $rule.Port -RemoteAddress LocalSubnet -Profile Private -Enabled True -EdgeTraversalPolicy Block | Out-Null
+}
+
+Write-Host "Database service '$($service.Name)' is accepting local connections on port $databasePort. Private-network firewall rules now allow ClinicOS clients on TCP 3001 and discovery on UDP 3011. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:$databasePort/mysql, including the password you set in the installer."
