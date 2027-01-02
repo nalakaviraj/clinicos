@@ -274,6 +274,11 @@ function App() {
       setSetupProgress('Setup complete. You can now sign in.')
     } catch (error) {
       setLoginNotice(error instanceof Error ? error.message : 'Local branch setup could not be completed.')
+      const status = await window.clinicOS?.localBranchStatus().catch(() => null)
+      if (status) {
+        setLocalBranchConfigured(status.configured)
+        setLocalServerError(status.error)
+      }
     } finally {
       unsubscribe?.()
       setSetupBusy(false)
