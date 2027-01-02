@@ -45,10 +45,15 @@ if ($knownServices.Count -eq 0) {
 $service = $knownServices | Select-Object -First 1
 if ($service.Status -ne 'Running') {
   Start-Service -Name $service.Name
-  $service = Get-Service -Name $service.Name
 }
+$deadline = (Get-Date).AddSeconds(60)
+do {
+  $service = Get-Service -Name $service.Name
+  if ($service.Status -eq 'Running') { break }
+  Start-Sleep -Seconds 1
+} while ((Get-Date) -lt $deadline)
 if ($service.Status -ne 'Running') {
-  throw "Database service '$($service.Name)' did not start. Check Windows Services and the MariaDB error log."
+  throw "Database service '$($service.Name)' did not become ready within 60 seconds. Check Windows Services and the MariaDB error log."
 }
 
 Write-Host "Database service '$($service.Name)' is running. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:3306/mysql, including the password you set in the installer."
