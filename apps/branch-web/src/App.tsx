@@ -382,7 +382,7 @@ function App() {
       setPatients(list => [patient, ...list]); setShowRegistration(false); setView('Active chart')
       setNotice(`${name} registered and saved to the branch development database.`)
     } catch {
-      setServerState('offline'); setNotice('Could not reach the branch server. The patient was not saved.')
+      setServerState('offline'); setNotice('Connection was lost during registration. The branch may have saved the patient and visit; check Patients or Active chart before retrying.')
     }
   }
   async function saveVitals(event: FormEvent<HTMLFormElement>) {

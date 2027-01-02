@@ -127,7 +127,12 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
         visit: result.chartNumber, visitDate: result.visitDate, stage: result.status === 'WAITING_DOCTOR' ? 'Waiting for doctor' : 'Waiting for vitals', doctor: patient.doctor,
         time: new Date().toLocaleTimeString('en-LK', { timeZone: timezone, hour: '2-digit', minute: '2-digit' }), vitals: null,
       })
-    } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient could not be checked in.') }
+    } catch (error) {
+      if (error instanceof TypeError) {
+        setCheckInTarget(null)
+        setNotice('Connection was lost during check-in. The visit may already be open; check Active chart before retrying. The branch blocks duplicate active visits.')
+      } else setNotice(error instanceof Error ? error.message : 'Patient could not be checked in.')
+    }
     finally { setCheckInId('') }
   }
 
