@@ -56,4 +56,23 @@ if ($service.Status -ne 'Running') {
   throw "Database service '$($service.Name)' did not become ready within 60 seconds. Check Windows Services and the MariaDB error log."
 }
 
-Write-Host "Database service '$($service.Name)' is running. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:3306/mysql, including the password you set in the installer."
+$databasePort = 3306
+$deadline = (Get-Date).AddSeconds(60)
+$portReady = $false
+do {
+  $client = [System.Net.Sockets.TcpClient]::new()
+  try {
+    $client.Connect('127.0.0.1', $databasePort)
+    $portReady = $true
+  } catch {
+    Start-Sleep -Seconds 1
+  } finally {
+    $client.Dispose()
+  }
+} while (-not $portReady -and (Get-Date) -lt $deadline)
+
+if (-not $portReady) {
+  throw "Database service '$($service.Name)' is running but port $databasePort is not accepting local connections after 60 seconds. Check the MariaDB instance configuration and confirm TCP port $databasePort is enabled."
+}
+
+Write-Host "Database service '$($service.Name)' is accepting local connections on port $databasePort. Continue with npm run branch:setup and enter the root account URL as mysql://root@127.0.0.1:$databasePort/mysql, including the password you set in the installer."
