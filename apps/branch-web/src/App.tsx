@@ -327,7 +327,7 @@ function App() {
     }
     const address = target.origin
     try {
-      const response = await fetch(`${address}/api/health`)
+      const response = await fetch(`${address}/api/health`, { signal: AbortSignal.timeout(5000) })
       if (!response.ok) throw new Error('The address responded, but it is not a clinicOS branch server.')
       const health = await response.json()
       if (!health.ok || !health.branchId) throw new Error('The address responded, but it is not a clinicOS branch server.')
@@ -335,7 +335,9 @@ function App() {
       sessionStorage.removeItem('clinicos_session')
       window.location.reload()
     } catch (error) {
-      setLoginNotice(error instanceof Error ? error.message : 'Could not reach that branch server. Check the address and network.')
+      setLoginNotice(error instanceof Error && error.name === 'TimeoutError'
+        ? 'The branch server did not respond within 5 seconds. Check that it is running and both computers are on the same network.'
+        : error instanceof Error ? error.message : 'Could not reach that branch server. Check the address and network.')
     } finally { setConnectionBusy(false) }
   }
 
