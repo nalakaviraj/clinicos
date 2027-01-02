@@ -100,7 +100,11 @@ export default function PatientsWorkspace({ api, token, canEdit, timezone, docto
       setEditing(false)
       await openChart(chart.patient.id)
       setPatients(items => items.map(item => item.id === result.patient.id ? { ...item, ...result.patient } : item))
-    } catch (error) { setNotice(error instanceof Error ? error.message : 'Patient details could not be saved.') }
+    } catch (error) {
+      setNotice(error instanceof TypeError
+        ? 'Connection was lost while saving patient details. The change may have saved; reconnect, close this chart, then reopen it to verify before editing again.'
+        : error instanceof Error ? error.message : 'Patient details could not be saved.')
+    }
   }
 
   function beginCheckIn(patient: PatientRow, shouldSkipVitals: boolean) {
